@@ -357,7 +357,7 @@ esm4_ssp585_r1,esm4_ssp585,ssp585,1
 | --- | --- |
 | `case_name` | **Required**, unique. It names the case's files, work directory, archive directory and Slurm jobs, and it becomes `CASE_NAME`. Allowed characters: letters, digits, `.`, `_`, `-`. |
 | `pp_dir`, `outdir` | Set the yaml's `directories.pp_dir` / `outdir`. If missing, `--pp-dir` / `--outdir` are used; if there's no `--outdir` either, the template's outdir + `/<case_name>`. |
-| `archive_dir`, `start`, `stop` | Passed to the submitter as `ARCHIVE_DIR`, `START`, `STOP`. If missing, `--archive-dir` or the submitter's own setting is used. |
+| `archive_dir`, `start`, `stop` | Passed to the submitter as `ARCHIVE_DIR`, `START`, `STOP`. If missing, `--archive-dir` or the submitter's own setting is used. A case with an archive directory also gets `ARCHIVE=1`. |
 | any key of the experiment JSON | Sets that key, e.g. `experiment_id`, `realization_index`, `branch_time_in_parent`, `parent_variant_label`. The value is converted to the type of the template's value (number or string). An empty cell keeps the template's value. |
 | helper columns | A column that isn't a JSON key but appears as `{column}` in some value or pattern (like `case` above). It only fills in patterns. |
 
@@ -414,8 +414,9 @@ Check a couple of generated files before submitting.
 `submit_all.sh` runs `fremor_submit_tables.py` once per case in MODE=yaml, with the
 Python that ran `fremor_make_cases.py` (or `PYTHON` from the environment), setting
 `CASE_NAME`, `FREMOR_YAML`, a fixed `WORK_DIR=<jobs-root>/<case_name>`, and any
-`ARCHIVE_DIR`/`START`/`STOP`. The Slurm, staging and archive settings still come from
-the submitter's config block, so set those there first.
+`ARCHIVE_DIR`/`START`/`STOP` (plus `ARCHIVE=1` when `ARCHIVE_DIR` is set). The other
+Slurm, staging and archive settings still come from the submitter's config block, so
+set those there first.
 
 ```bash
 DRY_RUN=1 ~/fremor_cases/esm4/submit_all.sh    # check what would be submitted

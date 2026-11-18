@@ -20,6 +20,7 @@ Columns:
   plus ``/<case_name>``.
 - ``archive_dir``, ``start``, ``stop``: passed to the submitter as ARCHIVE_DIR,
   START and STOP. Missing or empty -> ``--archive-dir`` / the submitter's own value.
+  A case with an archive dir also gets ARCHIVE=1.
 - any other column: a key of the experiment config json to set, e.g.
   ``experiment_id``, ``realization_index``, ``branch_time_in_parent``. The value
   takes the type of the template's value (int / float / str). An empty cell keeps
@@ -248,6 +249,9 @@ def main(): # pylint: disable=too-many-locals,too-many-statements,too-many-branc
             value = row.get(col) or (args.archive_dir if col == 'archive_dir' else None)
             if value:
                 env[var] = fill(value, row, col)
+        if 'ARCHIVE_DIR' in env:
+            # an archive dir only takes effect with ARCHIVE=1
+            env['ARCHIVE'] = '1'
         assigns = ' '.join(f'{var}={shlex.quote(val)}' for var, val in env.items())
         submit_lines.append(
             f'run_case {shlex.quote(name)} {assigns} WORK_DIR="{jobs_root}/{name}"')
