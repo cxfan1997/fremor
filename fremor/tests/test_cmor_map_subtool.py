@@ -892,6 +892,74 @@ async def test_map_app_arrow_keys_retarget_actions(temp_dir): # pylint: disable=
         assert not str(first_var.label).endswith('<- atmos:pr')
 
 
+def _visible_actions(app):
+    """Names of the app's own keybinding actions the footer currently shows."""
+    return {binding[1] for binding in MapApp.BINDINGS if app.check_action(binding[1], ())}
+
+
+@pytest.mark.asyncio
+async def test_map_app_footer_lists_only_actions_for_cursor_node(temp_dir): # pylint: disable=redefined-outer-name
+    ''' the footer only lists the keys that apply to the cmip tree node under the cursor (and
+    to the staged state): table-level keys on a table, mapping keys on a variable, plus
+    clear/reduce on a mapped source; undo/save/restore only once something is staged '''
+    pp_dir, varlist_dir, tables_dir = _make_session_fixture(temp_dir)
+    yamlfile = _amon_yaml(temp_dir, pp_dir, varlist_dir, tables_dir, component_names=['atmos'])
+    session = MapSession(yamlfile)
+    app = MapApp(session)
+
+    async with app.run_test() as pilot:
+        assert _visible_actions(app) == {'refresh_tree', 'quit'}
+
+        cmip_tree = app.query_one('#cmip_tree')
+        table_node = cmip_tree.root.children[0]
+        unmapped_node = table_node.children[0]
+        cmip_tree.root.expand()
+        table_node.expand()
+        unmapped_node.expand()
+        await pilot.pause()
+
+        table_level = {'toggle_disabled', 'edit_table_settings', 'refresh_tree', 'quit'}
+        cmip_tree.move_cursor(table_node)
+        await pilot.pause()
+        assert _visible_actions(app) == table_level
+
+        cmip_tree.move_cursor(unmapped_node)  # a status branch still belongs to its table
+        await pilot.pause()
+        assert _visible_actions(app) == table_level
+
+        pr_node = next(n for n in unmapped_node.children if n.data['var'] == 'pr')
+        cmip_tree.move_cursor(pr_node)
+        await pilot.pause()
+        assert _visible_actions(app) == table_level | {'assign_mapping', 'add_mapping'}
+
+        cmip_tree.move_cursor(table_node)  # leaving the variable drops it as the 'm' target
+        await pilot.pause()
+        assert app.selected_cmip is None
+        assert _visible_actions(app) == table_level
+
+        app.action_toggle_disabled()
+        await pilot.pause()
+        staged = {'toggle_disabled', 'edit_table_settings', 'restore_pending', 'save_pending',
+                  'quit'}
+        assert _visible_actions(app) == staged
+
+        session.set_mapping('Amon', 'atmos', 'precip', 'pr')
+        session.save_pending()
+        app._populate_cmip_tree() # pylint: disable=protected-access
+        await pilot.pause()
+        table_node = cmip_tree.root.children[0]
+        mapped_node = table_node.children[1]
+        cmip_tree.root.expand()
+        table_node.expand()
+        mapped_node.expand()
+        await pilot.pause()
+        cmip_tree.move_cursor(mapped_node.children[0])
+        await pilot.pause()
+        assert app.selected_cmip['kind'] == 'source'
+        assert _visible_actions(app) == table_level | {
+            'assign_mapping', 'add_mapping', 'clear_mapping', 'set_reduce'}
+
+
 @pytest.mark.asyncio
 async def test_map_app_assign_mapping(temp_dir): # pylint: disable=redefined-outer-name
     ''' pressing 'm' only stages the mapping in memory (dirty-marks the node in place,
@@ -2127,18 +2195,24 @@ async def test_map_app_toggle_disabled_from_variable_selection(temp_dir): # pyli
 
 @pytest.mark.asyncio
 async def test_map_app_toggle_disabled_no_selection_warns(temp_dir): # pylint: disable=redefined-outer-name
-    ''' pressing 't' with nothing selected yet warns instead of raising '''
+    ''' with nothing selected yet 't' is hidden from the footer and pressing it does nothing,
+    while calling the action directly still warns instead of raising '''
     pp_dir, varlist_dir, tables_dir = _make_session_fixture(temp_dir)
     yamlfile = _amon_yaml(temp_dir, pp_dir, varlist_dir, tables_dir)
-    app = MapApp(MapSession(yamlfile))
+    session = MapSession(yamlfile)
+    app = MapApp(session)
 
     async with app.run_test() as pilot:
         notifications = []
         app.notify = lambda message, **kwargs: notifications.append(message) # pylint: disable=protected-access
 
+        assert not app.check_action('toggle_disabled', ())
         await pilot.press('t')
         await pilot.pause()
+        assert not notifications
+        assert not session.has_pending_changes
 
+        app.action_toggle_disabled()
         assert any('select' in message for message in notifications)
 
 
@@ -2538,14 +2612,18 @@ async def test_map_app_edit_table_settings_invalid_then_cancel(temp_dir): # pyli
 
 @pytest.mark.asyncio
 async def test_map_app_edit_table_settings_no_selection_warns(temp_dir): # pylint: disable=redefined-outer-name
-    ''' 'e' with no table in context warns instead of opening the dialog '''
+    ''' 'e' with no table in context is hidden and doesn't open the dialog; the action itself
+    still warns if called directly '''
     _, session = _settings_session(temp_dir)
     app = MapApp(session)
     async with app.run_test() as pilot:
         notifications = []
         app.notify = lambda message, **kwargs: notifications.append((message, kwargs.get('severity')))
+        assert not app.check_action('edit_table_settings', ())
         await pilot.press('e')
         await pilot.pause()
+        assert not isinstance(app.screen, TableSettingsScreen)
+        app.action_edit_table_settings()
         assert not isinstance(app.screen, TableSettingsScreen)
         assert any(sev == 'warning' for _msg, sev in notifications)
 
@@ -2709,22 +2787,27 @@ async def test_map_app_mapping_zonal_variable_offers_zonal_mean(temp_dir, keys, 
 
 @pytest.mark.asyncio
 async def test_map_app_set_reduce_needs_a_mapping(temp_dir): # pylint: disable=redefined-outer-name
-    ''' 'z' with nothing mapped selected warns instead of opening the picker '''
+    ''' 'z' with nothing mapped selected is hidden and doesn't open the picker; the action
+    itself still warns if called directly '''
     yamlfile, _ = _zonal_fixture(temp_dir)
     app = MapApp(MapSession(yamlfile))
     async with app.run_test() as pilot:
         notifications = []
         app.notify = lambda message, **kwargs: notifications.append((message, kwargs.get('severity')))
+        assert not app.check_action('set_reduce', ())
         await pilot.press('z')
         await pilot.pause()
         assert not isinstance(app.screen, ReduceScreen)
-        assert any(sev == 'warning' for _msg, sev in notifications)
 
         unmapped_node = app.query_one('#cmip_tree').root.children[0].children[0]
         ta_node = next(node for node in unmapped_node.children if node.data['var'] == 'ta')
         app.on_tree_node_selected(_FakeTreeEvent(ta_node, 'cmip_tree'))
+        assert not app.check_action('set_reduce', ())
         await pilot.press('z')
         await pilot.pause()
+        assert not isinstance(app.screen, ReduceScreen)
+
+        app.action_set_reduce()
         assert not isinstance(app.screen, ReduceScreen)
         assert any(sev == 'warning' for _msg, sev in notifications)
 
@@ -3056,9 +3139,17 @@ async def test_map_app_empty_actions_and_settings_cancel_are_reported(temp_dir):
         app.notify = lambda message, **kwargs: notifications.append(
             (message, kwargs.get('severity')))
 
+        # nothing selected or staged: the keys are hidden and inert...
+        assert not any(app.check_action(action, ())
+                       for action in ('assign_mapping', 'undo', 'save_pending'))
         await pilot.press('m', 'u', 's')
         await pilot.pause()
         assert not session.has_pending_changes
+        assert not notifications
+        # ...while the actions themselves still explain why if invoked directly
+        app.action_assign_mapping()
+        app.action_undo()
+        app.action_save_pending()
         assert len(notifications) == 3
         app.action_clear_mapping()
         app._stage_table_settings('Amon', {'grid_label': 'partial'})

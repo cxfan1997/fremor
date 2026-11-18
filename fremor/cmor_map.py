@@ -941,6 +941,11 @@ class MapSession:
         return edit
 
     @property
+    def can_undo(self) -> bool:
+        """True if there is a staged mapping edit for undo() to revert."""
+        return bool(self._history)
+
+    @property
     def has_pending_changes(self) -> bool:
         """True if any staged mapping edit, disabled-flag toggle, grid/ps settings edit, or
         new target_components entry hasn't been written to disk yet."""
@@ -1501,6 +1506,7 @@ class MapApp(App):
                         self._source_label(f'{comp}:{key}', table_name, comp, key),
                         data={'kind': 'source', 'table': table_name, 'var': val,
                               'component': comp, 'local_key': key})
+        self.refresh_bindings()
 
     # ---- pp tree (lazily populated on expand) ----
 
@@ -1685,16 +1691,45 @@ class MapApp(App):
         to the node under the cursor."""
         data = node.data or {}
         kind = data.get('kind')
-        if 'table' in data:
-            self.selected_table_name = data['table']
+        # status-category branches carry no table name of their own; they belong to their
+        # parent table node
+        table_data = data if 'table' in data else (node.parent.data or {}) if node.parent else {}
+        self.selected_table_name = table_data.get('table')
         if kind == 'table':
             self._show_table_settings(data['table'])
-        if kind not in ('var', 'source'):
-            return
-        self.selected_cmip = data
-        self.selected_cmip_node = node
-        self.query_one('#selected_cmip', Static).update(self._format_selected_cmip(data))
-        self._update_cmip_detail(data)
+        if kind in ('var', 'source'):
+            self.selected_cmip = data
+            self.selected_cmip_node = node
+            self._update_cmip_detail(data)
+        else:
+            # a table, branch or the root has no variable to act on: drop the previous one
+            # rather than letting 'm'/'d'/... silently apply to a node the cursor has left
+            self.selected_cmip = None
+            self.selected_cmip_node = None
+        self.query_one('#selected_cmip', Static).update(
+            self._format_selected_cmip(self.selected_cmip))
+        self.refresh_bindings()
+
+    def check_action(self, action: str, parameters: tuple) -> Optional[bool]:
+        """Hide footer keys (and block their actions) that can't apply to the cmip tree
+        node in context or the current staged state, so the footer only lists what the
+        selected table/variable/source actually supports."""
+        kind = (self.selected_cmip or {}).get('kind')
+        on_table = lambda: self.selected_table_name is not None  # pylint: disable=unnecessary-lambda-assignment
+        pending = lambda: self.session.has_pending_changes  # pylint: disable=unnecessary-lambda-assignment
+        available = {
+            'assign_mapping': lambda: kind in ('var', 'source'),
+            'add_mapping': lambda: kind in ('var', 'source'),
+            'clear_mapping': lambda: kind == 'source',
+            'set_reduce': lambda: self._reduce_target() is not None,
+            'toggle_disabled': on_table,
+            'edit_table_settings': on_table,
+            'undo': lambda: self.session.can_undo,
+            'restore_pending': pending,
+            'save_pending': pending,
+            'refresh_tree': lambda: not pending(),
+        }.get(action)
+        return True if available is None else available()
 
     def on_tree_node_highlighted(self, event: Tree.NodeHighlighted) -> None:
         """Track the cmip tree cursor as the arrow keys move it. Jumping the pp tree to a
@@ -1768,6 +1803,9 @@ class MapApp(App):
     # ---- actions ----
 
     def _refresh_table_pending_label(self, table_name: str) -> None:
+        # every staged edit passes through here, so it's also where the footer catches up
+        # with the new undo/save/restore availability
+        self.refresh_bindings()
         table_node = self.table_nodes.get(table_name)
         if table_node is not None:
             report = self.session.table_report(table_name)
@@ -1869,6 +1907,7 @@ class MapApp(App):
             self._mark_assigned(self.selected_cmip_node, table_name, component, local_key)
             assigned_node = self.selected_cmip_node
         self._last_assigned = (table_name, component, local_key, cmip_var, assigned_node)
+        self.refresh_bindings()  # 'z' now applies to the just-mapped variable
 
         self.notify(f'staged {local_key} ({component}) -> {cmip_var} in {table_name} '
                    "(press 's' to save)")
@@ -1973,6 +2012,7 @@ class MapApp(App):
                                   'var': self.selected_cmip['var']}
         self.query_one('#selected_cmip', Static).update(
             self._format_selected_cmip(self.selected_cmip))
+        self.refresh_bindings()
         self._quit_confirmed = False
 
     def action_toggle_disabled(self) -> None:
