@@ -1678,22 +1678,38 @@ class MapApp(App):
 
     # ---- selection tracking ----
 
+    def _focus_cmip_node(self, node) -> None:
+        """Make a cmip tree node the target of the keybinding actions and refresh the
+        detail boxes for it. Runs whenever the cursor lands on a node, whether by arrow
+        keys (NodeHighlighted) or by Enter/click (NodeSelected), so actions always apply
+        to the node under the cursor."""
+        data = node.data or {}
+        kind = data.get('kind')
+        if 'table' in data:
+            self.selected_table_name = data['table']
+        if kind == 'table':
+            self._show_table_settings(data['table'])
+        if kind not in ('var', 'source'):
+            return
+        self.selected_cmip = data
+        self.selected_cmip_node = node
+        self.query_one('#selected_cmip', Static).update(self._format_selected_cmip(data))
+        self._update_cmip_detail(data)
+
+    def on_tree_node_highlighted(self, event: Tree.NodeHighlighted) -> None:
+        """Track the cmip tree cursor as the arrow keys move it. Jumping the pp tree to a
+        source's file stays on Enter/click, so scrolling through the tree doesn't expand
+        pp directories on every keypress."""
+        if event.control.id == 'cmip_tree':
+            self._focus_cmip_node(event.node)
+
     def on_tree_node_selected(self, event: Tree.NodeSelected) -> None:
         """Update selected mapping details and preview the selected pp file."""
         data = event.node.data or {}
         kind = data.get('kind')
 
         if event.control.id == 'cmip_tree':
-            if 'table' in data:
-                self.selected_table_name = data['table']
-            if kind == 'table':
-                self._show_table_settings(data['table'])
-            if kind not in ('var', 'source'):
-                return
-            self.selected_cmip = data
-            self.selected_cmip_node = event.node
-            self.query_one('#selected_cmip', Static).update(self._format_selected_cmip(data))
-            self._update_cmip_detail(data)
+            self._focus_cmip_node(event.node)
             if kind == 'source':
                 # covers both a one-to-one mapping and one particular source of a
                 # multiply-mapped variable -- both carry component/local_key here.

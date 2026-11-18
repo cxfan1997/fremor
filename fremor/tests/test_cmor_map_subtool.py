@@ -846,6 +846,53 @@ async def test_map_app_save_preserves_open_tables_but_collapses_status_nodes(tem
 
 
 @pytest.mark.asyncio
+async def test_map_app_arrow_keys_retarget_actions(temp_dir): # pylint: disable=redefined-outer-name
+    ''' moving the cmip tree cursor with the arrow keys (no Enter/click) makes the node under
+    the cursor the target of 'm', so the mapping lands on the highlighted variable '''
+    pp_dir, varlist_dir, tables_dir = _make_session_fixture(temp_dir)
+
+    comp_ts_dir = Path(pp_dir) / 'atmos' / 'ts' / 'monthly' / '5yr'
+    comp_ts_dir.mkdir(parents=True)
+    _write_nc_file(comp_ts_dir / 'atmos.000101-000512.pr.nc', 'pr', units='kg m-2 s-1')
+
+    yamlfile = _amon_yaml(temp_dir, pp_dir, varlist_dir, tables_dir, component_names=['atmos'])
+    session = MapSession(yamlfile)
+    app = MapApp(session)
+
+    async with app.run_test() as pilot:
+        cmip_tree = app.query_one('#cmip_tree')
+        table_node = cmip_tree.root.children[0]
+        unmapped_node = table_node.children[0]
+        cmip_tree.root.expand()
+        table_node.expand()
+        unmapped_node.expand()
+        cmip_tree.focus()
+        await pilot.pause()
+        assert cmip_tree.cursor_node is cmip_tree.root
+
+        # root -> Amon -> Unmapped -> first var
+        await pilot.press('down', 'down', 'down')
+        await pilot.pause()
+        first_var = unmapped_node.children[0]
+        assert cmip_tree.cursor_node is first_var
+        assert app.selected_cmip_node is first_var
+
+        await pilot.press('down')
+        await pilot.pause()
+        second_var = unmapped_node.children[1]
+        assert cmip_tree.cursor_node is second_var
+        assert app.selected_cmip_node is second_var
+        assert app.selected_cmip['var'] == second_var.data['var']
+
+        _select_pp_file(app, 'pr')
+        await pilot.press('m')
+        await pilot.pause()
+
+        assert str(second_var.label).endswith('<- atmos:pr')
+        assert not str(first_var.label).endswith('<- atmos:pr')
+
+
+@pytest.mark.asyncio
 async def test_map_app_assign_mapping(temp_dir): # pylint: disable=redefined-outer-name
     ''' pressing 'm' only stages the mapping in memory (dirty-marks the node in place,
     doesn't touch disk or rebuild the tree); pressing 's' afterward saves it '''
