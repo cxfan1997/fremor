@@ -487,7 +487,7 @@ def _read_exp_grid(exp_json: Optional[str]) -> dict:
         return {}
     try:
         exp_data = get_json_file_data(exp_json)
-    except Exception as exc:
+    except (OSError, ValueError) as exc:
         fre_logger.warning('could not read exp_json %s: %s', exp_json, exc)
         return {}
     return {field: exp_data.get(exp_key) for field, exp_key in _EXP_GRID_KEYS.items()}
@@ -631,8 +631,57 @@ class MapSession:
         keys = _matching_variable_keys(variable_entry, var, self.mip_era)
         return {key: variable_entry[key] for key in keys}
 
+    def _stage_new_varlist_mapping(self, table_name: str, component_name: str,
+                                   local_key: str, cmip_var: str,
+                                   chunk: Optional[str], freq: Optional[str],
+                                   data_series_type: str) -> object:
+        """Create a varlist mapping and, when needed, its target component entry."""
+        already_declared = any(
+            comp.get('component_name') == component_name
+            for comp in self.table_targets_by_name[table_name].get('target_components') or []
+        )
+        if self.varlist_dir is None:
+            raise ValueError(
+                f'cannot create a new varlist for component {component_name!r} in table '
+                f'{table_name!r}: no existing variable_list entries in the yaml to infer '
+                'a varlist directory from')
+        static = data_series_type == STATIC_DATA_SERIES_TYPE
+        # Match the naming used by fremor config --freq static.
+        list_suffix = f'_{STATIC_FREQ}' if static else ''
+        fname = f'{self.era_upper}_{table_name}_{component_name}{list_suffix}.list'
+        path = f'{self.varlist_dir}/{fname}'
+
+        if not already_declared:
+            if chunk is None and not static:
+                raise ValueError(
+                    f'cannot map component {component_name!r} into table {table_name!r}: '
+                    'it has no target_components entry yet and no chunk was given to '
+                    'create one -- the new varlist would be an orphan file fremor yaml '
+                    'never reads')
+            new_component = {
+                'component_name': component_name,
+                'variable_list': path,
+                'data_series_type': data_series_type,
+            }
+            if not static:
+                new_component['chunk'] = _bronx_to_iso_chunk(chunk)
+                if freq is not None and freq != self.table_freq(table_name):
+                    new_component['freq'] = freq
+            self.table_targets_by_name[table_name].setdefault(
+                'target_components', []).append(new_component)
+            self.new_target_components.add((table_name, component_name))
+            fre_logger.info('staged new target_components entry for %s/%s (not yet saved)',
+                            table_name, component_name)
+
+        data = get_json_file_data(path) if Path(path).is_file() else {}
+        old_value = data.get(local_key, _UNSET)
+        data[local_key] = _remapped_value(old_value, cmip_var)
+        self.varlists_by_table[table_name].append((component_name, path, data))
+        return old_value
+
     def set_mapping(self, table_name: str, component_name: str, local_key: str,
                     cmip_var: str, chunk: Optional[str] = None,
+                    freq: Optional[str] = None,
                     data_series_type: str = 'ts') -> None:
         """Stage data[local_key] = cmip_var for the component's variable_list, creating an
         in-memory entry (placed in the varlist directory inferred from the yaml's existing
@@ -654,52 +703,14 @@ class MapSession:
             anywhere in the yaml exists to infer a varlist directory from.
         """
         entries = self.varlists_by_table.setdefault(table_name, [])
-        for component, path, data in entries:
+        for component, _path, data in entries:
             if component == component_name:
                 old_value = data.get(local_key, _UNSET)
                 data[local_key] = _remapped_value(old_value, cmip_var)
                 break
         else:
-            already_declared = any(
-                comp.get('component_name') == component_name
-                for comp in self.table_targets_by_name[table_name].get('target_components') or []
-            )
-            if self.varlist_dir is None:
-                raise ValueError(
-                    f'cannot create a new varlist for component {component_name!r} in table '
-                    f'{table_name!r}: no existing variable_list entries in the yaml to infer '
-                    'a varlist directory from')
-            static = data_series_type == STATIC_DATA_SERIES_TYPE
-            # same naming as fremor config --freq static
-            list_suffix = f'_{STATIC_FREQ}' if static else ''
-            fname = f'{self.era_upper}_{table_name}_{component_name}{list_suffix}.list'
-            path = f'{self.varlist_dir}/{fname}'
-
-            if not already_declared:
-                if chunk is None and not static:
-                    raise ValueError(
-                        f'cannot map component {component_name!r} into table {table_name!r}: '
-                        'it has no target_components entry yet and no chunk was given to '
-                        'create one -- the new varlist would be an orphan file fremor yaml '
-                        'never reads')
-                target_components = self.table_targets_by_name[table_name].setdefault(
-                    'target_components', [])
-                new_component = {
-                    'component_name': component_name,
-                    'variable_list': path,
-                    'data_series_type': data_series_type,
-                }
-                if not static:
-                    new_component['chunk'] = _bronx_to_iso_chunk(chunk)
-                target_components.append(new_component)
-                self.new_target_components.add((table_name, component_name))
-                fre_logger.info('staged new target_components entry for %s/%s (not yet saved)',
-                                table_name, component_name)
-
-            data = get_json_file_data(path) if Path(path).is_file() else {}
-            old_value = data.get(local_key, _UNSET)
-            data[local_key] = _remapped_value(old_value, cmip_var)
-            entries.append((component_name, path, data))
+            old_value = self._stage_new_varlist_mapping(
+                table_name, component_name, local_key, cmip_var, chunk, freq, data_series_type)
 
         self.dirty_keys.add((table_name, component_name, local_key))
         self._history.append(_Edit(table_name, component_name, local_key, old_value))
@@ -774,14 +785,19 @@ class MapSession:
         return None
 
     def table_freq(self, table_name: str) -> Optional[str]:
-        """The freq configured for table_name's table_target (e.g. 'monthly') -- this is the
+        """The shared freq configured for table_name's table_target (e.g. 'monthly') -- this is the
         directory fremor yaml will actually read pp files from at CMORization time
         (``{pp_dir}/{component}/{data_series_type}/{freq}/{chunk}``), regardless of which
-        freq subdirectory a pp file staged in this UI happens to live under. None if unset in
-        the yaml (fremor yaml then derives one from the MIP table itself, but only for
-        CMIP6-family eras) -- freq-based validation in the map UI is skipped in that case
-        rather than guessing."""
+        freq subdirectory a pp file staged in this UI happens to live under. None if component
+        frequencies differ or the yaml leaves freq unset."""
         return self.table_targets_by_name[table_name].get('freq')
+
+    def component_freq(self, table_name: str, component_name: str) -> Optional[str]:
+        """Frequency configured for one component, falling back to the table-wide frequency."""
+        for component in self.table_targets_by_name[table_name].get('target_components') or []:
+            if component.get('component_name') == component_name:
+                return component.get('freq') or self.table_freq(table_name)
+        return self.table_freq(table_name)
 
     def component_chunk(self, table_name: str, component_name: str) -> Optional[str]:
         """Bronx-form chunk (e.g. '5yr') configured for component_name's target_components
@@ -1426,6 +1442,69 @@ class MapApp(App):
             return base_label + self.PENDING_SUFFIX
         return base_label
 
+    def _populate_unmapped_node(self, table_node, table_name: str, report: dict) -> None:
+        """Add the table's unmapped variables to its tree node."""
+        unmapped = report['unmapped']
+        unmapped_node = table_node.add(
+            f'Unmapped ({len(unmapped)})', data={'kind': 'branch'})
+        for var in unmapped:
+            unmapped_node.add_leaf(
+                var, data={'kind': 'var', 'table': table_name, 'var': var})
+
+    def _populate_mapped_node(self, table_node, table_name: str, report: dict) -> None:
+        """Add one-to-one and CMIP7 multi-brand variables to the mapped tree node."""
+        # A CMIP7 variable may be mapped once per source when each source has a distinct brand.
+        mapped_sources = {
+            var: [(comp, key, None)] for var, (comp, key) in report['one_to_one_mapped'].items()
+        }
+        mapped_sources.update(report.get('multi_brand_mapped', {}))
+        mapped_node = table_node.add(
+            f'Mapped ({len(mapped_sources)})', data={'kind': 'branch'})
+        for var in sorted(mapped_sources):
+            for component, local_key, brand in mapped_sources[var]:
+                label = f'{var} <- {component}:{local_key}' + self._brand_note(brand)
+                mapped_node.add_leaf(
+                    self._source_label(label, table_name, component, local_key),
+                    data={'kind': 'source', 'table': table_name, 'var': var,
+                          'component': component, 'local_key': local_key})
+
+    def _populate_multiply_mapped_node(self, table_node, table_name: str,
+                                       report: dict) -> None:
+        """Add multiply-mapped variables and their source entries to the tree."""
+        multiply_mapped = report['multiply_mapped']
+        multi_node = table_node.add(
+            f'Multiply-mapped ({len(multiply_mapped)})', data={'kind': 'branch'})
+        for var, entries in multiply_mapped.items():
+            var_node = multi_node.add(
+                f'{var} ({len(entries)})',
+                data={'kind': 'var', 'table': table_name, 'var': var})
+            brands = report.get('multiply_mapped_brands', {}).get(var)
+            for index, (component, local_key) in enumerate(entries):
+                label = f'{component}:{local_key}'
+                if brands:
+                    label += self._brand_note(brands[index] or 'unresolved')
+                var_node.add_leaf(
+                    self._source_label(label, table_name, component, local_key),
+                    data={'kind': 'source', 'table': table_name, 'var': var,
+                          'component': component, 'local_key': local_key})
+
+    def _populate_unknown_node(self, table_node, table_name: str, report: dict) -> None:
+        """Add unknown-mapped variables and their source entries to the tree."""
+        unknown_mapped = report['unknown_mapped']
+        unknown_node = table_node.add(
+            f'Unknown ({len(unknown_mapped)})', data={'kind': 'branch'})
+        for var in unknown_mapped:
+            sources = report['unknown_sources'].get(var, [])
+            var_node = unknown_node.add(
+                f'{var} ({len(sources)})',
+                data={'kind': 'var', 'table': table_name, 'var': var})
+            for component, local_key in sources:
+                var_node.add_leaf(
+                    self._source_label(f'{component}:{local_key}',
+                                       table_name, component, local_key),
+                    data={'kind': 'source', 'table': table_name, 'var': var,
+                          'component': component, 'local_key': local_key})
+
     def _populate_cmip_tree(self, preserve_table_expansion: bool = False) -> None:
         """Rebuild the MIP tree with status categories collapsed.
 
@@ -1456,56 +1535,10 @@ class MapApp(App):
                 expand=table_name in expanded_tables,
             )
             self.table_nodes[table_name] = table_node
-
-            unmapped_node = table_node.add(
-                f'Unmapped ({len(report["unmapped"])})', data={'kind': 'branch'})
-            for var in report['unmapped']:
-                unmapped_node.add_leaf(var, data={'kind': 'var', 'table': table_name, 'var': var})
-
-            # a CMIP7 variable whose sources each CMORize to a different brand is mapped fine
-            # -- one entry per source, each with its brand
-            mapped_sources = {
-                var: [(comp, key, None)] for var, (comp, key) in report['one_to_one_mapped'].items()
-            }
-            mapped_sources.update(report.get('multi_brand_mapped', {}))
-            mapped_node = table_node.add(
-                f'Mapped ({len(mapped_sources)})', data={'kind': 'branch'})
-            for var in sorted(mapped_sources):
-                for comp, key, brand in mapped_sources[var]:
-                    label = f'{var} <- {comp}:{key}' + self._brand_note(brand)
-                    mapped_node.add_leaf(
-                        self._source_label(label, table_name, comp, key),
-                        data={'kind': 'source', 'table': table_name, 'var': var,
-                              'component': comp, 'local_key': key})
-
-            multi_node = table_node.add(
-                f'Multiply-mapped ({len(report["multiply_mapped"])})', data={'kind': 'branch'})
-            for var, entries in report['multiply_mapped'].items():
-                var_node = multi_node.add(
-                    f'{var} ({len(entries)})',
-                    data={'kind': 'var', 'table': table_name, 'var': var})
-                brands = report.get('multiply_mapped_brands', {}).get(var)
-                for index, (comp, key) in enumerate(entries):
-                    label = f'{comp}:{key}'
-                    if brands:
-                        label += self._brand_note(brands[index] or 'unresolved')
-                    var_node.add_leaf(
-                        self._source_label(label, table_name, comp, key),
-                        data={'kind': 'source', 'table': table_name, 'var': var,
-                              'component': comp, 'local_key': key})
-
-            unknown_node = table_node.add(
-                f'Unknown ({len(report["unknown_mapped"])})', data={'kind': 'branch'})
-            for val in report['unknown_mapped']:
-                sources = report['unknown_sources'].get(val, [])
-                val_node = unknown_node.add(
-                    f'{val} ({len(sources)})',
-                    data={'kind': 'var', 'table': table_name, 'var': val})
-                for comp, key in sources:
-                    val_node.add_leaf(
-                        self._source_label(f'{comp}:{key}', table_name, comp, key),
-                        data={'kind': 'source', 'table': table_name, 'var': val,
-                              'component': comp, 'local_key': key})
+            self._populate_unmapped_node(table_node, table_name, report)
+            self._populate_mapped_node(table_node, table_name, report)
+            self._populate_multiply_mapped_node(table_node, table_name, report)
+            self._populate_unknown_node(table_node, table_name, report)
         self.refresh_bindings()
 
     # ---- pp tree (lazily populated on expand) ----
@@ -1587,7 +1620,7 @@ class MapApp(App):
             return
         try:
             local_vars = static_file_variables(static_file)
-        except Exception as exc:
+        except (OSError, RuntimeError) as exc:
             fre_logger.warning('could not read static file %s: %s', static_file, exc)
             node.add_leaf(f'(could not read {Path(static_file).name})', data={'kind': 'info'})
             return
@@ -1748,8 +1781,8 @@ class MapApp(App):
             if kind == 'source':
                 # covers both a one-to-one mapping and one particular source of a
                 # multiply-mapped variable -- both carry component/local_key here.
-                table_freq = self.session.table_freq(data['table'])
-                found = self._navigate_pp_tree_to(data['component'], data['local_key'], table_freq)
+                component_freq = self.session.component_freq(data['table'], data['component'])
+                found = self._navigate_pp_tree_to(data['component'], data['local_key'], component_freq)
                 if not found:
                     self.notify(
                         f'pp file for {data["component"]}:{data["local_key"]} not found '
@@ -1855,19 +1888,19 @@ class MapApp(App):
         cmip_var = self.selected_cmip['var']
         component = self.selected_pp['component']
         local_key = self.selected_pp['local_key']
-        table_freq = self.session.table_freq(table_name)
+        component_freq = self.session.component_freq(table_name, component)
         pp_freq = self.selected_pp.get('freq')
-        if pp_freq == STATIC_FREQ and table_freq != STATIC_FREQ:
+        if pp_freq == STATIC_FREQ and component_freq != STATIC_FREQ:
             self.notify(
                 f'{local_key} comes from {component}\'s static file, but {table_name} is not a '
                 f'static table target (freq "{STATIC_FREQ}") -- map time-invariant variables in a '
                 f'cmor yaml made by fremor config --freq {STATIC_FREQ} instead.', severity='error')
             return
-        if table_freq and pp_freq and table_freq != pp_freq:
+        if component_freq and pp_freq and component_freq != pp_freq:
             self.notify(
-                f'{table_name} is configured for freq "{table_freq}", but the selected pp '
+                f'{component} in {table_name} is configured for freq "{component_freq}", but the selected pp '
                 f'file is under freq "{pp_freq}" -- fremor yaml would never actually find '
-                f'{local_key} there at CMORization time. Pick a pp file under "{table_freq}" '
+                f'{local_key} there at CMORization time. Pick a pp file under "{component_freq}" '
                 'instead.', severity='error')
             return
         component_chunk = self.session.component_chunk(table_name, component)
@@ -1891,6 +1924,7 @@ class MapApp(App):
         try:
             self.session.set_mapping(
                 table_name, component, local_key, cmip_var, chunk=self.selected_pp.get('chunk'),
+                freq=pp_freq,
                 data_series_type=STATIC_DATA_SERIES_TYPE if pp_freq == STATIC_FREQ else 'ts')
         except ValueError as exc:
             self.notify(str(exc), severity='error')

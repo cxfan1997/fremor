@@ -217,7 +217,8 @@ def yaml(yamlfile, run_strict, run_one, dry_run, start, stop, print_cli_call, co
               help='dmget executable name or path.')
 @click.option('--dry-run', '--dry_run', is_flag=True, default=False,
               help='List the selected files without invoking dmget.')
-def stage(yamlfile, start, stop, dmget_bin, dry_run):
+@click.pass_context
+def stage(ctx, yamlfile, start, stop, dmget_bin, dry_run):
     """Stage all mapped archive inputs for a YAML-driven run in one dmget batch."""
     input_files = cmor_stage_subtool(
         yamlfile=yamlfile,
@@ -225,6 +226,7 @@ def stage(yamlfile, start, stop, dmget_bin, dry_run):
         stop=stop,
         dmget_bin=dmget_bin,
         dry_run=dry_run,
+        log_file=ctx.find_root().params.get('log_file'),
     )
     if dry_run:
         for input_file in input_files:
@@ -307,8 +309,8 @@ def find(varlist, table_config_dir, opt_var_name):
               help=RUN_ONE_HELP,
               required = False)
 @click.option('--opt-var-name', '--opt_var_name', type = str, default = None,
-              help='Variable to process. Without --varlist, the name is used for both the input '
-                   'and MIP table variable.',
+              help='Variable to process. With --varlist, selects a local variable and preserves '
+                   'its MIP mapping. Without --varlist, the name is used for both.',
               required=False)
 @click.option('-g', '--grid-label', '--grid_label', type = str, default = None,
               help = 'label representing grid type of input data, e.g. gn for native or gr for regridded, ' + \
@@ -389,8 +391,9 @@ def varlist_(dir_targ, strict_mode, output_variable_list, mip_table):
               help='Root post-processing directory containing per-component subdirectories.')
 @click.option('-t', '--mip-tables-dir', '--mip_tables_dir', type=str, required=True,
               help='Directory containing MIP table JSON files.')
-@click.option('-m', '--mip-era', '--mip_era', type=str, required=True,
-              help='MIP era identifier, e.g. cmip6, cmip6plus, or cmip7.')
+@click.option('-m', '--mip-era', '--mip_era', type=str, default=None,
+              help='MIP era identifier, e.g. cmip6, cmip6plus, or cmip7. If omitted, inferred '
+                   'from the MIP table filenames.')
 @click.option('-e', '--exp-config', '--exp_config', type=str, required=True,
               help='Path to JSON experiment/input configuration file expected by CMOR.')
 @click.option('-o', '--output-yaml', '--output_yaml', type=str, required=True,
@@ -403,18 +406,22 @@ def varlist_(dir_targ, strict_mode, output_variable_list, mip_table):
               help="glob pattern to use for selecting pp component directory names. default '*'")
 @click.option('--strict-varlist','--strict_varlist', is_flag=True, default=False,
               help='pass strict_mode flag to fremor varlist')
-@click.option('--freq', type=str, default='monthly',
-              help='Temporal frequency string, e.g. monthly, daily. Default monthly. Use static '
+@click.option('--freq', type=str, default=None,
+              help='Temporal frequency string, e.g. monthly, daily. If omitted, use the '
+                   'frequencies found in each component\'s Bronx pp directory. Use static '
                    'to map the time-invariant variables in each component\'s static file, '
                    '<component>.static.nc, onto the tables\' fixed (fx) entries instead.')
-@click.option('--chunk', type=str, default='5yr',
-              help='Time chunk string, e.g. 5yr, 10yr. Default 5yr.')
-@click.option('--grid', type=str, default='g999',
-              help='Grid label anchor name, e.g. g999, gn. Default g999.')
+@click.option('--chunk', type=str, default=None,
+              help='Time chunk string, e.g. 5yr, 10yr. If omitted, use the chunks found in each '
+                   'component\'s Bronx pp directory.')
+@click.option('--grid', type=str, default=None,
+              help='Grid label anchor name, e.g. g999, gn. If omitted, use the experiment '
+                   'config\'s grid_label or the g999 placeholder.')
 @click.option('--overwrite', is_flag=True, default=False,
               help='Overwrite existing variable list files.')
-@click.option('--calendar', type=str, default='noleap',
-              help='Calendar type, e.g. noleap, 360_day. Default noleap.')
+@click.option('--calendar', type=str, default=None,
+              help='Calendar type, e.g. noleap, 360_day. If omitted, use the experiment '
+                   'config\'s calendar or the noleap placeholder.')
 @click.option('--check_freq', is_flag=True, default=False, help=CONFIG_CHECK_FREQ_HELP)
 @click.option('--dmget-bin', '--dmget_bin', type=str, default='dmget', show_default=True,
               help='dmget executable name or path. With --freq static, every component\'s static '

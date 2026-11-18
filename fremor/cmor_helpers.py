@@ -64,7 +64,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
-from typing import Optional, List, Union
+from typing import Optional, List, Tuple, Union
 
 import numpy as np
 from netCDF4 import Dataset, Variable
@@ -394,9 +394,10 @@ def resolve_named_ps_source( table_target: dict,
     Resolve a cmor yaml table target's optional ``ps_component`` (and ``ps_local_name``, default ``ps``)
     into the input directory holding that component's surface pressure, at the table's ``freq``.
 
-    The component's ``chunk`` and ``data_series_type`` are taken from its entry in this table target's
-    ``target_components``, else from any other table target listing it, else from this table target's
-    first component -- the ps file has to share the variables' date ranges to be found anyway.
+    The component's ``freq``, ``chunk`` and ``data_series_type`` are taken from its entry in this
+    table target's ``target_components``, else from any other table target listing it, else from
+    this table target's first component -- the ps file has to share the variables' date ranges to
+    be found anyway.
 
     :param table_target: The cmor yaml table target.
     :type table_target: dict
@@ -433,6 +434,7 @@ def resolve_named_ps_source( table_target: dict,
                            ps_component, component['chunk'], component['data_series_type'],
                            component['component_name'])
 
+    freq = component.get('freq') or freq
     indir = (f"{pp_dir}/{ps_component}/{component['data_series_type']}/{freq}/"
              f"{iso_to_bronx_chunk(component['chunk'])}")
     return {'indir': indir, 'local_var': table_target.get('ps_local_name') or 'ps'}
@@ -481,7 +483,8 @@ def component_input_path(pp_dir: Union[str, Path], freq: Optional[str], componen
 
     :param pp_dir: The cmor yaml's pp directory.
     :type pp_dir: str or Path
-    :param freq: The table target's FRE frequency directory, e.g. 'monthly'. Unused for static components.
+    :param freq: The table target's FRE frequency directory, e.g. 'monthly'. A component-level
+        ``freq`` takes precedence. Unused for static components.
     :type freq: str or None
     :param component: One of the table target's ``target_components`` entries.
     :type component: dict
@@ -491,6 +494,7 @@ def component_input_path(pp_dir: Union[str, Path], freq: Optional[str], componen
     """
     if is_static_component(component):
         return static_file_path(pp_dir, component['component_name'])
+    freq = component.get('freq') or freq
     return (f"{pp_dir}/{component['component_name']}/{component['data_series_type']}/{freq}/"
             f"{iso_to_bronx_chunk(component['chunk'])}")
 
@@ -1020,6 +1024,108 @@ def get_bronx_freq_from_mip_table(json_table_config: str) -> str:
     return bronx_freq
 
 
+def _brand_time_mismatch_reason(mip_dims: Union[list, str], has_time_dim: bool,
+                                has_time_bnds: bool) -> Optional[str]:
+    """Return why a brand's MIP time dimensions conflict with the input."""
+    dimensions = mip_dims.split() if isinstance(mip_dims, str) else mip_dims
+    mip_has_time = any(dim.startswith('time') for dim in dimensions)
+    if not has_time_dim and mip_has_time:
+        return ('MIP dims contain a time dimension '
+                'but input data is time-invariant')
+    if has_time_dim and has_time_bnds and 'time1' in mip_dims:
+        return 'MIP dims contain time1 but input data has time_bnds'
+    if has_time_dim and not has_time_bnds and 'time' in mip_dims and 'time1' not in mip_dims:
+        return 'MIP dims contain time (mean) but input data lacks time_bnds'
+    return None
+
+
+_BRAND_MASK_CELL_METHODS = {
+    'air': 'air',
+    'cl': 'cloud',
+    'ccl': 'convective_cloud',
+    'crp': 'crops',
+    'fis': 'floating_ice_shelf',
+    'gis': 'grounded_ice_sheet',
+    'ifs': 'ice_free_sea',
+    'is': 'ice_sheet',
+    'li': 'land_ice',
+    'lnd': 'land',
+    'multi': 'sector',
+    'ng': 'natural_grasses',
+    'pst': 'pastures',
+    'scl': 'stratiform_cloud',
+    'sea': 'sea',
+    'si': 'sea_ice',
+    'simp': 'sea_ice_melt_pond',
+    'sir': 'sea_ice_ridges',
+    'shb': 'shrubs',
+    'sn': 'snow',
+    'tree': 'trees',
+    'ufs': 'unfrozen_soil',
+    'veg': 'vegetation',
+    'wl': 'wetland',
+}
+
+
+def _brand_cell_method_mismatch_reason(brand: str,
+                                       cell_methods: str,
+                                       has_time_dim: bool = True,
+                                       check_mask: bool = True) -> Optional[str]:
+    """Return why a brand's temporal prefix or masking suffix conflicts with cell methods."""
+    method_prefixes = (
+        ('time: mean', 'tavg'),
+        ('time: maximum', 'tmax'),
+        ('time: minimum', 'tmin'),
+        ('time: point', 'tpt'),
+    )
+    if has_time_dim:
+        brand_temporal = brand.split('-')[0]
+        for cell_method, method_prefix in method_prefixes:
+            if cell_method in cell_methods:
+                if brand_temporal != method_prefix:
+                    return (f'temporal prefix {brand_temporal} does not match '
+                            f'cell_methods {cell_methods}')
+                break
+
+    if not check_mask:
+        return None
+
+    brand_mask = brand.rsplit('-', maxsplit=1)[-1]
+    normalized_methods = re.sub(r'\s+', ' ', cell_methods).lower()
+    where_masks = set(re.findall(r'\bwhere\s+([a-z][a-z0-9_]*)\b', normalized_methods))
+    lsi_mean = re.search(
+        r'\barea:\s*mean\s*\(\s*over\s+land\s+and\s+sea\s+ice\s*\)',
+        normalized_methods,
+    ) is not None
+
+    if brand_mask == 'u':
+        matches_mask = not where_masks and not lsi_mean
+    elif brand_mask == 'lsi':
+        matches_mask = lsi_mean
+    elif brand_mask in _BRAND_MASK_CELL_METHODS:
+        matches_mask = _BRAND_MASK_CELL_METHODS[brand_mask] in where_masks
+    else:
+        return None
+    if not matches_mask:
+        return (f'masking suffix {brand_mask} does not match '
+                f'cell_methods {cell_methods}')
+    return None
+
+
+def _brand_has_expected_vertical_dimension(brand: str, mip_dims: Union[list, str],
+                                           input_vert_dim: Union[str, int]) -> bool:
+    """Whether a brand has the vertical dimension requested by the input data."""
+    if input_vert_dim == 0:
+        return True
+    expected_mip_vert = INPUT_TO_MIP_VERT_DIM.get(
+        input_vert_dim.lower(), input_vert_dim.lower())
+    if expected_mip_vert is None or expected_mip_vert in mip_dims:
+        return True
+    fre_logger.debug('filtering out brand %s: expected MIP vert dim %s '
+                     'not found in %s', brand, expected_mip_vert, mip_dims)
+    return False
+
+
 def filter_brands( brands: list,
                    target_var: str,
                    mip_var_cfgs: dict,
@@ -1032,17 +1138,9 @@ def filter_brands( brands: list,
     Disambiguate multiple CMIP7 variable brands by comparing input data
     properties against each candidate brand's MIP dimension list.
 
-    Two filters are applied in sequence:
-
-    1. **Time type**: Time-invariant input data (``has_time_dim=False``, e.g.
-       from a static file) keeps only the brands without any time dimension
-       (the ``ti`` brands). Otherwise, the presence or absence of time bounds in
-       the input data is compared to whether the brand's MIP dimensions contain
-       ``time`` (time-mean, has bounds) or ``time1`` (instantaneous, no bounds).
-    2. **Vertical coordinate**: The input data's vertical dimension name is
-       mapped to the corresponding MIP dimension name (via
-       ``INPUT_TO_MIP_VERT_DIM``) and brands whose MIP dimensions do not
-       include it are excluded.
+    Filters compare time and vertical dimensions, ``cell_methods`` (temporal
+    method and, when candidates have different mask suffixes, mask), and the
+    input variable's ``standard_name`` against each table entry.
 
     :param brands: List of candidate brand strings to filter.
     :type brands: list[str]
@@ -1053,6 +1151,10 @@ def filter_brands( brands: list,
     :type mip_var_cfgs: dict
     :param has_time_bnds: Whether the input dataset contains ``time_bnds``.
     :type has_time_bnds: bool
+    :param cell_methods: Input variable's cell methods attribute, if available.
+    :type cell_methods: str or None
+    :param standard_name: Input variable's standard_name attribute, if available.
+    :type standard_name: str or None
     :param input_vert_dim: The vertical dimension name from the input dataset,
         or ``0`` if no vertical dimension is present.
     :type input_vert_dim: str or int
@@ -1062,65 +1164,34 @@ def filter_brands( brands: list,
     :return: The single brand string that survived disambiguation.
     :rtype: str
     """
-    # map input vertical dim to MIP equivalent
-    expected_mip_vert = None
-    if input_vert_dim != 0:
-        expected_mip_vert = INPUT_TO_MIP_VERT_DIM.get(
-            input_vert_dim.lower(), input_vert_dim.lower())
-
     filtered_brands = []
+    mask_suffixes = set()
+    for brand in brands:
+        suffix = brand.rsplit('-', maxsplit=1)[-1]
+        if suffix in _BRAND_MASK_CELL_METHODS or suffix in {'lsi', 'u'}:
+            mask_suffixes.add(suffix)
+    check_mask = len(mask_suffixes) > 1
     for brand in brands:
 
         mip_key = f'{target_var}_{brand}'
         mip_dims = mip_var_cfgs['variable_entry'][mip_key]['dimensions']
-        mip_standard_name = mip_var_cfgs['variable_entry'][mip_key]['standard_name']
 
-        # time filter
-        mip_has_time = any(dim.startswith('time') for dim in
-                           (mip_dims.split() if isinstance(mip_dims, str) else mip_dims))
-        if not has_time_dim and mip_has_time:
-            fre_logger.debug('filtering out brand %s: MIP dims contain a time dimension '
-                             'but input data is time-invariant', brand)
-            continue
-        if has_time_dim and has_time_bnds and 'time1' in mip_dims:
-            fre_logger.debug('filtering out brand %s: MIP dims contain time1 '
-                             'but input data has time_bnds', brand)
-            continue
-        if has_time_dim and not has_time_bnds and 'time' in mip_dims and 'time1' not in mip_dims:
-            fre_logger.debug('filtering out brand %s: MIP dims contain time (mean) '
-                             'but input data lacks time_bnds', brand)
+        time_mismatch = _brand_time_mismatch_reason(
+            mip_dims, has_time_dim, has_time_bnds)
+        if time_mismatch is not None:
+            fre_logger.debug('filtering out brand %s: %s', brand, time_mismatch)
             continue
 
-        # vertical filter
-        if expected_mip_vert is not None and expected_mip_vert not in mip_dims:
-            fre_logger.debug('filtering out brand %s: expected MIP vert dim %s '
-                             'not found in %s', brand, expected_mip_vert, mip_dims)
+        if not _brand_has_expected_vertical_dimension(brand, mip_dims, input_vert_dim):
             continue
 
-        # cell_methods temporal filter: match brand temporal prefix to input cell_methods. static
-        # fields often still carry e.g. 'time: point' from the history file they were taken from
-        if cell_methods is not None and has_time_dim:
-            time_method = None
-            if 'time: mean' in cell_methods:
-                time_method = 'tavg'
-            elif 'time: maximum' in cell_methods:
-                time_method = 'tmax'
-            elif 'time: minimum' in cell_methods:
-                time_method = 'tmin'
-            elif 'time: point' in cell_methods:
-                time_method = 'tpt'
-
-            if time_method is not None:
-                brand_temporal = brand.split('-')[0]
-                if brand_temporal != time_method:
-                    fre_logger.debug('filtering out brand %s: temporal prefix %s '
-                                     'does not match cell_methods %s',
-                                     brand, brand_temporal, cell_methods)
-                    continue
-
-        if standard_name is not None and standard_name != mip_standard_name:
-            fre_logger.debug("filtering out brand %s: input var standard_name does not match mip table's", brand )
-            continue
+        # Static fields may retain stale temporal cell_methods, but their masking still applies.
+        if cell_methods is not None:
+            cell_method_mismatch = _brand_cell_method_mismatch_reason(
+                brand, cell_methods, has_time_dim=has_time_dim, check_mask=check_mask)
+            if cell_method_mismatch is not None:
+                fre_logger.debug('filtering out brand %s: %s', brand, cell_method_mismatch)
+                continue
 
         fre_logger.debug('appending %s to list of possible brands', brand)
         filtered_brands.append(brand)
@@ -1130,15 +1201,33 @@ def filter_brands( brands: list,
                         filtered_brands[0])
         return filtered_brands[0]
 
+    if len(filtered_brands) > 1 and standard_name is not None:
+        standard_name_brands = []
+        for brand in filtered_brands:
+            mip_key = f'{target_var}_{brand}'
+            mip_standard_name = mip_var_cfgs['variable_entry'][mip_key]['standard_name']
+            if standard_name == mip_standard_name:
+                standard_name_brands.append(brand)
+            else:
+                fre_logger.debug(
+                    "filtering out brand %s: input var standard_name does not match mip table's",
+                    brand,
+                )
+        filtered_brands = standard_name_brands
+        if len(filtered_brands) == 1:
+            fre_logger.info('cmip7 brand disambiguation successful, selected brand: %s',
+                            filtered_brands[0])
+            return filtered_brands[0]
+
     # no error logging here: callers probing input files (fremor check/map) expect failures
     if len(filtered_brands) == 0:
         raise ValueError(
-            f'multiple brands {brands} found for {target_var}, '
+            f'brands {brands} found for {target_var}, '
             f'but none survived disambiguation filtering')
 
     raise ValueError(
         f'multiple brands {filtered_brands} remain for {target_var} after '
-        f'disambiguation \u2014 cannot determine which brand to use')
+        f'disambiguation - cannot determine which brand to use')
 
 
 def scalar_z_coords(ds: Dataset, local_var: str) -> dict:
@@ -1165,6 +1254,32 @@ def scalar_z_coords(ds: Dataset, local_var: str) -> dict:
     return coords
 
 
+def scalar_wavelength_axis(ds: Dataset, local_var: str, target_var: str,
+                           mip_var_cfgs: dict) -> Optional[Tuple[str, float]]:
+    """Map a fixed wavelength in ``local_var``'s comment to its MIP-table dimension."""
+    comment = getattr(ds.variables[local_var], 'comment', '')
+    wavelength = re.search(
+        r'\bwavelength\s*:\s*([0-9]+(?:\.[0-9]+)?)\s*nm\b', comment, re.IGNORECASE
+    ) if isinstance(comment, str) else None
+    if wavelength is None:
+        return None
+
+    value = float(wavelength.group(1))
+    for mip_var, entry in mip_var_cfgs['variable_entry'].items():
+        if mip_var != target_var and not mip_var.startswith(f'{target_var}_'):
+            continue
+        dimensions = entry.get('dimensions', [])
+        if isinstance(dimensions, str):
+            dimensions = dimensions.split()
+        for dimension in dimensions:
+            table_wavelength = re.fullmatch(
+                r'lambda([0-9]+(?:\.[0-9]+)?)nm', dimension, re.IGNORECASE
+            )
+            if table_wavelength and float(table_wavelength.group(1)) == value:
+                return dimension, value
+    return None
+
+
 def resolve_cmip7_brand(ds: Dataset, local_var: str, target_var: str,
                         mip_var_cfgs: dict, var_dim_with_scalars: int) -> str:
     """
@@ -1173,9 +1288,17 @@ def resolve_cmip7_brand(ds: Dataset, local_var: str, target_var: str,
     coordinates included), disambiguated by ``filter_brands`` when more than one remains.
 
     :raises ValueError: If no brand's dimensions match the input data.
+    :raises ValueError: If the input variable has no ``cell_methods`` attribute.
     :return: The brand, e.g. ``'tavg-h2m-hxy-u'``.
     :rtype: str
     """
+    cell_methods = getattr(ds.variables[local_var], 'cell_methods', None)
+    if not isinstance(cell_methods, str) or not cell_methods.strip():
+        raise ValueError(
+            f"input variable {local_var!r} has no cell_methods value; "
+            'required to resolve its CMIP7 brand'
+        )
+
     brands = []
     for mip_var in mip_var_cfgs['variable_entry'].keys():
         if all([ target_var == mip_var.split('_')[0],
@@ -1195,7 +1318,7 @@ def resolve_cmip7_brand(ds: Dataset, local_var: str, target_var: str,
             brands, target_var, mip_var_cfgs,
             has_time_bnds = 'time_bnds' in ds.variables,
             input_vert_dim = get_vertical_dimension(ds, local_var),
-            cell_methods = getattr(ds.variables[local_var], 'cell_methods', None),
+            cell_methods = cell_methods,
             standard_name = getattr(ds.variables[local_var], 'standard_name', None),
             has_time_dim = any(dim.startswith('time') for dim in ds.variables[local_var].dimensions)
         )
@@ -1227,8 +1350,11 @@ def resolve_input_file_brand(input_file: Union[str, Path], local_var: str, targe
     if len(brands) == 1:
         return brands[0]
     with Dataset(input_file, 'r') as ds:
-        var_dim = ds.variables[local_var].ndim + len(scalar_z_coords(ds, local_var)) - \
+        var_dim = (
+            ds.variables[local_var].ndim + len(scalar_z_coords(ds, local_var)) +
+            int(scalar_wavelength_axis(ds, local_var, target_var, mip_var_cfgs) is not None) -
             REDUCE_METHODS.get(reduce, 0)
+        )
         return resolve_cmip7_brand(ds, local_var, target_var, mip_var_cfgs, var_dim)
 
 
