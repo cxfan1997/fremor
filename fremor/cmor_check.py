@@ -743,6 +743,11 @@ def _vertical_dim_finding(mip_vert_tokens: list, files: list,
         finding['status'] = 'ok'
     else:
         finding['status'] = 'vertical_dim_mismatch'
+        if all(token is not None and token.startswith('plev') for token in mip_vert_tokens):
+            finding['reason'] = (
+                'target requires data on its requested pressure levels; supply matching '
+                'pressure-level input or an explicitly validated vertical interpolation; '
+                'renaming the input coordinate is not a conversion')
 
     if input_vert in ('alevel', 'alevhalf') and \
             _ps_file_for(representative, ps_source, ps_fallback) is None:
@@ -780,6 +785,25 @@ def _attr_status(mip_values: list, input_value: Optional[str]) -> str:
         return 'missing'
     normalized_targets = {_normalize_attr_value(v) for v in mip_values}
     return 'ok' if _normalize_attr_value(input_value) in normalized_targets else 'mismatch'
+
+
+def _cell_methods_status(mip_values: list, input_value: Optional[str]) -> str:
+    """Distinguish missing unqualified area metadata from conflicting methods or masks."""
+    def normalized(value):
+        return re.sub(r'\s*:\s*', ': ', _normalize_attr_value(value))
+
+    targets = [normalized(value) for value in mip_values]
+    source = normalized(input_value) if input_value else input_value
+    status = _attr_status(targets, source)
+    if status != 'mismatch':
+        return status
+
+    # FRE may declare only the temporal method. Do not infer the missing spatial operation.
+    for target in targets:
+        temporal_only = re.sub(r'^area: (?:mean )?(?=time:)', '', target)
+        if temporal_only != target and source == temporal_only:
+            return 'incomplete'
+    return 'mismatch'
 
 
 # CMIP6 table cell_measures placeholders meaning "chosen by the modeling group", "optional" or
@@ -916,7 +940,7 @@ def _attrs_finding(mip_units: list, mip_cell_methods: list, files: list,
         }
 
     units_status = _attr_status(mip_units, input_attrs.get('units'))
-    cell_methods_status = _attr_status(mip_cell_methods, input_attrs.get('cell_methods'))
+    cell_methods_status = _cell_methods_status(mip_cell_methods, input_attrs.get('cell_methods'))
     cell_measures_status = _cell_measures_status(mip_cell_measures,
                                                  input_attrs.get('cell_measures'))
     cell_measures_entry = {
@@ -927,9 +951,13 @@ def _attrs_finding(mip_units: list, mip_cell_methods: list, files: list,
     if 'lookup_keys' in mip_cell_measures:
         cell_measures_entry['lookup_keys'] = mip_cell_measures['lookup_keys']
 
-    all_ok = units_status == cell_methods_status == cell_measures_status == 'ok'
-    return {
-        'status': 'ok' if all_ok else 'mismatch',
+    status = 'mismatch'
+    if (units_status == 'ok' and cell_measures_status == 'ok'
+            and cell_methods_status in {'ok', 'incomplete'}):
+        status = cell_methods_status
+
+    finding = {
+        'status': status,
         'file': str(representative),
         'units': {
             'status': units_status,
@@ -943,6 +971,15 @@ def _attrs_finding(mip_units: list, mip_cell_methods: list, files: list,
         },
         'cell_measures': cell_measures_entry,
     }
+    if cell_methods_status == 'incomplete':
+        finding['cell_methods']['reason'] = (
+            'temporal methods match an unqualified table entry, but input omits area metadata; '
+            'confirm the spatial operation rather than assuming equivalence')
+    if input_attrs.get('units') == '0-1' and '1' in mip_units:
+        finding['units']['reason'] = (
+            "'0-1' describes a range, not a CF unit; confirm fractional values and use '1'; "
+            'no unit conversion or metadata rewrite is inferred')
+    return finding
 
 
 # ---------------------------------------------------------------------------
@@ -1355,6 +1392,8 @@ def _dims_findings(var_entry: dict) -> list:
             (f"dims={dims['status']} (table wants {dims.get('mip_table_vertical_dims')}, "
              f"input has {dims.get('input_vertical_dim')})"),
         )
+        if dims.get('reason'):
+            findings.append((color, dims['reason']))
     if dims.get('missing_ps_file'):
         locations = []
         if dims.get('missing_mapped_ps_in'):
@@ -1418,7 +1457,8 @@ def _attrs_findings(var_entry: dict) -> list:
             detail = f"table wants {field['mip_table']}, input has {field['input']!r}"
             if field_name == 'cell_measures':
                 detail += ', compared by measure type'
-        findings.append((color, f"{field_name}={field['status']} ({detail})"))
+        findings.append((color, f"{field_name}={field['status']} ({detail})"
+                         + (f": {field['reason']}" if field.get('reason') else '')))
     return findings
 
 
