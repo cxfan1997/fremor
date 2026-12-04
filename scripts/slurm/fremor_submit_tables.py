@@ -59,8 +59,8 @@ def in_case(root):
 # ==============================================================================
 
 ## [env] short name telling cases (experiments / ensemble members) apart, e.g.
-## esm4_hist_r1. goes into the default WORK_DIR and ARCHIVE_DIR and into the
-## slurm job names (fremor_<CASE_NAME>_<table>). letters, digits, . _ - only.
+## esm4_hist_r1. goes into the default WORK_DIR, into values wrapped in in_case()
+## (e.g. OUTDIR) and into the slurm job names (fremor_<CASE_NAME>_<table>). letters, digits, . _ - only.
 ## empty -> single-case behaviour
 CASE_NAME = env('CASE_NAME', '')
 
@@ -146,14 +146,24 @@ LOCAL_ROOT = '${TMPDIR}'  # expanded inside the job, e.g. '/vftmp/${USER}/${SLUR
 ## <outdir>/<component>/<table>/<CMIP dirs>/*.nc; those first two levels are
 ## dropped, so ARCHIVE_DIR gets <CMIP dirs>/*.nc. CMOR's *.log files in CMOR_tmp
 ## are moved to the table's logs/ directory
-## [env] ARCHIVE and ARCHIVE_DIR. the default ARCHIVE_DIR keeps cases apart; drop
-## the CASE_NAME part to collect all cases in one CMIP directory tree
+## [env] ARCHIVE and ARCHIVE_DIR. ARCHIVE_DIR empty -> (MODE=yaml) FREMOR_YAML's
+## directories.archive_dir; a value set here or in the environment overrides it.
+## MODE=run needs it set. one archive can hold all cases, since archived outputs
+## are told apart by experiment and member; in_case('/path') keeps them apart
 ARCHIVE = env('ARCHIVE', '0') == '1'
-ARCHIVE_DIR = env('ARCHIVE_DIR', in_case('/path/to/archive'))
+ARCHIVE_DIR = env('ARCHIVE_DIR', '')
 ## parent of the per-table temporary outdirs (<root>/<table>/outdir).
 ## empty -> WORK_DIR. set a fixed path to resume with --continue: outputs of a
 ## failed job are not archived and stay there for the next submission to reuse [env]
 ARCHIVE_TMP_ROOT = env('ARCHIVE_TMP_ROOT', '')
+## [env] 1 -> (MODE=yaml) chunks whose output is already in the archive (ARCHIVE_DIR,
+## or else FREMOR_YAML's archive_dir) are neither recalled from tape nor CMORized
+## again: each table's yaml names the archive as directories.archive_dir, which
+## fremor stage --continue and fremor yaml --continue search. with ARCHIVE=1 every
+## submission continues, otherwise only --continue ones. only outputs named with the
+## yaml's source_id, experiment_id and variant label count, so a shared archive works
+## too. 0 -> the archive is not searched. not with --overwrite, which redoes everything
+SKIP_ARCHIVED = env('SKIP_ARCHIVED', '1') == '1'
 
 ## ---------------------------- slurm --------------------------------
 SLURM_ACCOUNT = ''      # --account, empty -> default
@@ -204,6 +214,26 @@ def in_queue(job_id):
     return bool(out.strip())
 
 
+def fremor_supports(command, flag):
+    """ true if `fremor <command> --help` of the fremor that ENV_SETUP provides lists
+    ``flag``, which older versions lack, e.g. ('stage', '--existing-dir') """
+    check = subprocess.run(['bash', '-c', f'{ENV_SETUP}\nfremor {command} --help'],
+                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                           universal_newlines=True, check=False)
+    return flag in check.stdout
+
+
+def fremor_yaml_archive_dir():
+    """ FREMOR_YAML's directories.archive_dir, environment variables expanded; '' if unset """
+    import yaml # pylint: disable=import-outside-toplevel
+    if not os.path.isfile(FREMOR_YAML):
+        die(f'FREMOR_YAML not found: {FREMOR_YAML}')
+    with open(FREMOR_YAML, encoding='utf-8') as handle:
+        doc = yaml.safe_load(handle) or {}
+    archive_dir = ((doc.get('cmor') or {}).get('directories') or {}).get('archive_dir')
+    return os.path.expandvars(str(archive_dir).strip()) if archive_dir else ''
+
+
 def read_jobid(table_work):
     """ the job id of the table's latest submission, '' if none """
     try:
@@ -231,12 +261,13 @@ def dump_yaml(doc):
         return yaml.dump(doc, Dumper=OrderedDumper, default_flow_style=False)
 
 
-def split_yaml(work_dir, tmp_root, wanted):
+def split_yaml(work_dir, tmp_root, wanted, archive_dir=None):
     """
     write one single-table yaml per selected table to <work_dir>/<table>/ (all other
     table_targets marked disabled: true, so named ps_component lookups across targets
-    keep working; with ``tmp_root``, outdir points at the table's temporary outdir).
-    returns the table names
+    keep working; with ``tmp_root``, outdir points at the table's temporary outdir;
+    ``archive_dir`` sets directories.archive_dir, '' removes it, None keeps
+    FREMOR_YAML's). returns the table names
     """
     import yaml # pylint: disable=import-outside-toplevel
     if not os.path.isfile(FREMOR_YAML):
@@ -255,6 +286,10 @@ def split_yaml(work_dir, tmp_root, wanted):
                 target['disabled'] = True
         if tmp_root:
             sub['cmor']['directories']['outdir'] = f'{tmp_root}/{name}/outdir'
+        if archive_dir:
+            sub['cmor']['directories']['archive_dir'] = archive_dir
+        elif archive_dir is not None:
+            sub['cmor']['directories'].pop('archive_dir', None)
         os.makedirs(os.path.join(work_dir, name), exist_ok=True)
         with open(os.path.join(work_dir, name, f'fremor_{name}.yaml'), 'w',
                   encoding='utf-8') as handle:
@@ -305,13 +340,18 @@ FREMOR_LOG=${TABLE_WORK}/fremor_${LABEL}.log
 
 LIST_INPUTS_YAML = r'''# write the table's input files (one per line) to INPUT_LIST. fremor stage
 # --dry_run prints every mapped input (+ ps companions), then a "Would stage N
-# files" summary line
+# files" summary line. with --continue it leaves out the inputs whose output
+# already exists, so finding none is fine then
 list_inputs() {
-    fremor stage -y "${TABLE_YAML}"@YEARS@ --dry_run > "${INPUT_LIST}.tmp" \
+    fremor stage -y "${TABLE_YAML}"@YEARS@ --dry_run@STAGE_ARGS@ > "${INPUT_LIST}.tmp" \
         || die "fremor stage --dry_run failed"
     grep -v -e '^Would stage' -e '^$' "${INPUT_LIST}.tmp" > "${INPUT_LIST}" || true
     rm -f "${INPUT_LIST}.tmp"
-    [[ -s ${INPUT_LIST} ]] || die "no input files found for ${LABEL}"
+    if [[ ! -s ${INPUT_LIST} ]]; then
+        [[ ${SKIP_EXISTING:-0} == 1 ]] || die "no input files found for ${LABEL}"
+        log "every input file's output already exists, nothing to stage"
+        return 0
+    fi
     log "found $(wc -l < "${INPUT_LIST}") input files -> ${INPUT_LIST}"
 }
 '''
@@ -376,6 +416,7 @@ check_on_disk() {
 # dmget offline files in batches, retrying until all are on disk
 stage_inputs() {
     local attempt
+    [[ -s ${INPUT_LIST} ]] || return 0
     if ! command -v dmget >/dev/null; then
         log "dmget not available, skipping tape recall"
         return 0
@@ -460,26 +501,15 @@ collect_cmor_logs() {
     log "moved ${count} CMOR log files to ${TABLE_WORK}/logs"
 }
 
-# move the CMORized .nc files into ARCHIVE_DIR, keeping the CMIP directory
-# structure. files already present in the archive are overwritten, and listed
-# in archive_overwritten.txt
+# move the CMORized .nc files into ARCHIVE_DIR with `fremor archive move`, keeping
+# the CMIP directory structure, and remove the directory shells left behind (and
+# CMOR_tmp, if nothing else is in it). files already present in the archive are
+# overwritten, and listed in archive_overwritten.txt
 archive_outputs() {
     local overwritten=${TABLE_WORK}/archive_overwritten.txt
-    local f dest count=0
-    : > "${overwritten}"
-    while IFS= read -r -d '' f; do
-        split_rel "${f}"
-        (( ${#PATH_PARTS[@]} > ARCHIVE_LEVELS + 1 )) \
-            || die "unexpected output layout, expected ${ARCHIVE_LEVELS} levels above the CMIP dirs: ${f}"
-        dest=${ARCHIVE_DIR}/$(IFS=/; echo "${PATH_PARTS[*]:ARCHIVE_LEVELS}")
-        [[ -e ${dest} ]] && echo "${dest}" >> "${overwritten}"
-        mkdir -p "$(dirname "${dest}")"
-        mv -f "${f}" "${dest}"
-        count=$((count + 1))
-    done < <(find "${TMP_OUTDIR}" -type f -name '*.nc' -not -path '*/CMOR_tmp/*' -print0)
-    # drop the directory shells left behind (and CMOR_tmp, if nothing else is in it)
-    find "${TMP_OUTDIR}" -mindepth 1 -depth -type d -empty -delete
-    log "archived ${count} files to ${ARCHIVE_DIR}"
+    logrun fremor -l "${FREMOR_LOG}" archive move -a "${ARCHIVE_DIR}" --outdir "${TMP_OUTDIR}" \
+        --levels "${ARCHIVE_LEVELS}" --overwritten-list "${overwritten}" \
+        || die "fremor archive move failed, see ${FREMOR_LOG}"
     [[ -s ${overwritten} ]] \
         && log "WARNING: overwrote $(wc -l < "${overwritten}") existing archive files, see ${overwritten}"
     return 0
@@ -512,8 +542,11 @@ def quoted(args):
     return ''.join(' ' + shlex.quote(str(a)) for a in args)
 
 
-def job_script(label, table_work, target, yaml_args, tmp_outdir): # pylint: disable=too-many-branches
-    """ the bash job script for table ``label`` (``target``: its RUN_TARGETS entry) """
+def job_script(label, table_work, target, yaml_args, tmp_outdir, stage_args=()): # pylint: disable=too-many-branches,too-many-arguments,too-many-positional-arguments
+    """
+    the bash job script for table ``label`` (``target``: its RUN_TARGETS entry).
+    ``stage_args``: extra `fremor stage` flags (MODE=yaml), e.g. --continue
+    """
     yaml_mode = MODE == 'yaml'
     years = quoted((['--start', START] if START else []) + (['--stop', STOP] if STOP else []))
 
@@ -531,7 +564,9 @@ def job_script(label, table_work, target, yaml_args, tmp_outdir): # pylint: disa
                 'SUBMIT_DIR': os.getcwd(), 'START': START, 'STOP': STOP}
     if yaml_mode:
         settings['TABLE_YAML'] = f'{table_work}/fremor_{label}.yaml'
-        cmor = f'logrun fremor -v -l "${{FREMOR_LOG}}" yaml -y "${{TABLE_YAML}}"{years}' \
+        if '--continue' in stage_args:
+            settings['SKIP_EXISTING'] = 1
+        cmor =f'logrun fremor -v -l "${{FREMOR_LOG}}" yaml -y "${{TABLE_YAML}}"{years}' \
                + quoted(yaml_args)
     else:
         settings.update(TABLE_JSON=target['table_json'], INDIR=target['indir'],
@@ -566,7 +601,8 @@ def job_script(label, table_work, target, yaml_args, tmp_outdir): # pylint: disa
         '# make fremor available. setup scripts may read unset variables\n',
         f'set +u\n{ENV_SETUP.strip()}\nset -u\n',
         JOB_FREMOR,
-        LIST_INPUTS_YAML.replace('@YEARS@', years) if yaml_mode else LIST_INPUTS_RUN,
+        LIST_INPUTS_YAML.replace('@YEARS@', years).replace('@STAGE_ARGS@', quoted(stage_args))
+        if yaml_mode else LIST_INPUTS_RUN,
         JOB_STAGE,
     ]
     if COPY_TO_LOCAL:
@@ -704,6 +740,14 @@ def main(): # pylint: disable=too-many-locals,too-many-statements,too-many-branc
 
     tmp_root = ''
     if ARCHIVE:
+        if not fremor_supports('archive move', '--overwritten-list'):
+            die('ARCHIVE=1 needs `fremor archive move`, which the fremor of ENV_SETUP lacks; '
+                'update fremor, or set ARCHIVE=0')
+        if not ARCHIVE_DIR and MODE == 'yaml':
+            ARCHIVE_DIR = fremor_yaml_archive_dir()
+        if not ARCHIVE_DIR:
+            die('ARCHIVE=1 needs ARCHIVE_DIR' +
+                (f', or directories.archive_dir in {FREMOR_YAML}' if MODE == 'yaml' else ''))
         try:
             os.makedirs(os.path.expanduser(ARCHIVE_DIR), exist_ok=True)
         except OSError as exc:
@@ -714,10 +758,38 @@ def main(): # pylint: disable=too-many-locals,too-many-statements,too-many-branc
         print(f'archive dir: {ARCHIVE_DIR} (temporary outdirs under {tmp_root})')
         hist(f'  archive: {ARCHIVE_DIR}, temporary outdirs under {tmp_root}')
 
+    # MODE=yaml: what fremor yaml --continue would skip is not recalled from tape
+    # either. with SKIP_ARCHIVED, each table's yaml names the archive as its
+    # directories.archive_dir, which both --continue runs search
+    stage_args = []
+    table_archive_dir = None   # for split_yaml: None keeps FREMOR_YAML's, '' removes it
+    if MODE == 'yaml':
+        if not SKIP_ARCHIVED:
+            table_archive_dir = ''
+        elif ARCHIVE:
+            table_archive_dir = ARCHIVE_DIR
+        searched_archive = (ARCHIVE_DIR if ARCHIVE else fremor_yaml_archive_dir()) if SKIP_ARCHIVED else ''
+        skip_archived = ARCHIVE and SKIP_ARCHIVED and not overwrite
+        if (skip_archived or '--continue' in yaml_args) and \
+                not fremor_supports('stage', '--existing-dir'):
+            print('WARNING: this fremor cannot skip existing outputs when staging; their inputs '
+                  'are recalled from tape anyway' +
+                  (', and chunks already in the archive are CMORized again' if skip_archived else ''))
+            hist('  fremor cannot skip existing outputs when staging'
+                 f'{" or archived ones" if skip_archived else ""}')
+        else:
+            if skip_archived and '--continue' not in yaml_args:
+                yaml_args.append('--continue')
+            if '--continue' in yaml_args:
+                stage_args = ['--continue']
+                if searched_archive:
+                    print(f'chunks already in {searched_archive} are skipped')
+                    hist(f'  skipping chunks already in {searched_archive}')
+
     # the per-table targets: label -> RUN_TARGETS entry (None in yaml mode, which
     # writes one single-table yaml per label instead)
     if MODE == 'yaml':
-        targets = dict.fromkeys(split_yaml(work_dir, tmp_root, tables))
+        targets = dict.fromkeys(split_yaml(work_dir, tmp_root, tables, table_archive_dir))
     else:
         targets = select_run_targets(tables)
     if not targets:
@@ -770,7 +842,7 @@ def main(): # pylint: disable=too-many-locals,too-many-statements,too-many-branc
         script = os.path.join(table_work, 'job.sh')
         tmp_outdir = f'{tmp_root}/{label}/outdir' if tmp_root else ''
         with open(script, 'w', encoding='utf-8') as handle:
-            handle.write(job_script(label, table_work, target, yaml_args, tmp_outdir))
+            handle.write(job_script(label, table_work, target, yaml_args, tmp_outdir, stage_args))
         os.chmod(script, 0o755)
 
         dep = ''
@@ -797,6 +869,9 @@ def main(): # pylint: disable=too-many-locals,too-many-statements,too-many-branc
     print(f'job ids appended to {HISTORY}')
     print(f"monitor with: squeue -u {os.environ.get('USER', '$USER')} "
           f"-o '%.10i %.40j %.9T %.10M %R' | grep {prefix}")
+    if ARCHIVE:
+        print(f'list what is archived with: fremor archive list -a {shlex.quote(ARCHIVE_DIR)}'
+              + (f' -y {shlex.quote(os.path.abspath(FREMOR_YAML))}' if MODE == 'yaml' else ''))
 
 
 if __name__ == '__main__':

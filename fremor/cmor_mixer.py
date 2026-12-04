@@ -15,6 +15,8 @@ output per variable, all read from that one file.
 Functions
 ---------
 - ``index_existing_outputs(...)``
+- ``output_identity(...)``
+- ``matches_output_identity(...)``
 - ``expected_output_prefix(...)``
 - ``find_existing_output(...)``
 - ``rewrite_netcdf_file_var(...)``
@@ -105,7 +107,7 @@ def _has_time_dim(ds: nc.Dataset, local_var: str) -> bool:
     return any(dim.startswith('time') for dim in ds.variables[local_var].dimensions)
 
 
-def index_existing_outputs(outdir: str) -> List[Path]:
+def index_existing_outputs(outdir: str, identity: Optional[Dict[str, str]] = None) -> List[Path]:
     """
     Every non-empty ``.nc`` file already under ``outdir``, outside CMOR's ``CMOR_tmp`` work
     area, listed once so each input file can be checked against it cheaply. Used by
@@ -113,13 +115,71 @@ def index_existing_outputs(outdir: str) -> List[Path]:
 
     :param outdir: Output directory root for CMORized files.
     :type outdir: str
+    :param identity: If given (see ``output_identity``), only files whose names carry this
+                     experiment's identifiers are listed -- for a directory, like an archive,
+                     that may hold the outputs of other experiments or ensemble members too.
+    :type identity: dict, optional
     :return: Paths of the existing output files.
     :rtype: list of Path
     """
     if not Path(outdir).is_dir():
         return []
     return [path for path in Path(outdir).rglob('*.nc')
-            if 'CMOR_tmp' not in path.parts and path.stat().st_size > 0]
+            if 'CMOR_tmp' not in path.parts and path.stat().st_size > 0
+            and (identity is None or matches_output_identity(path, identity))]
+
+
+def output_identity(exp_cfg: dict, exp_overrides: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+    """
+    The identifiers every CMOR output filename of one experiment and ensemble member carries,
+    each as one ``_``-separated field: ``source_id``, ``experiment_id``, the variant label
+    (``r<N>i<N>p<N>f<N>``, built from the exp config's indices) and, for CMIP7, whose
+    variable brands do not name the frequency, ``frequency``. The grid label is left out,
+    since a zonal or global mean gets its own (see ``variable_grid_label``).
+
+    :param exp_cfg: The experiment configuration.
+    :type exp_cfg: dict
+    :param exp_overrides: Attributes the run sets over the exp config's, e.g. CMIP7 frequency.
+    :type exp_overrides: dict, optional
+    :raises ValueError: If the exp config lacks source_id, experiment_id or an index.
+    :return: Identifier name -> value.
+    :rtype: dict
+    """
+    cfg = {**exp_cfg, **(exp_overrides or {})}
+    identity = {}
+    for key in ('source_id', 'experiment_id'):
+        if not str(cfg.get(key) or '').strip():
+            raise ValueError(f'exp config has no {key}, cannot tell its outputs apart from others')
+        identity[key] = str(cfg[key]).strip()
+    variant = ''
+    for letter, key in (('r', 'realization_index'), ('i', 'initialization_index'),
+                        ('p', 'physics_index'), ('f', 'forcing_index')):
+        # CMIP6 configs give bare numbers ('1'), CMIP7 ones the prefixed form ('r1')
+        index = str(cfg.get(key) or '').strip().lstrip(letter)
+        if not index.isdigit():
+            raise ValueError(f'exp config {key} = {cfg.get(key)!r} is not an index, '
+                             'cannot tell its outputs apart from others')
+        variant += f'{letter}{int(index)}'
+    identity['variant_label'] = variant
+    if str(cfg.get('mip_era', '')).upper() == 'CMIP7' and str(cfg.get('frequency') or '').strip():
+        identity['frequency'] = str(cfg['frequency']).strip()
+    return identity
+
+
+def matches_output_identity(path: Path, identity: Dict[str, str]) -> bool:
+    """
+    Whether output file ``path``'s name has every identifier of ``identity`` (see
+    ``output_identity``) as one of its ``_``-separated fields. The variant label may carry a
+    sub-experiment prefix, as in CMIP6's ``s1960-r1i1p1f1`` member id.
+    """
+    fields = path.name[:-len('.nc')].split('_') if path.name.endswith('.nc') else path.name.split('_')
+    for key, value in identity.items():
+        if key == 'variant_label':
+            if not any(field == value or field.endswith(f'-{value}') for field in fields):
+                return False
+        elif value not in fields:
+            return False
+    return True
 
 
 def _iso_daterange_years(iso_daterange: str) -> Optional[tuple]:
@@ -1152,7 +1212,8 @@ def cmor_run_subtool(indir: str = None,
                      ps_source: Optional[Dict[str, str]] = None,
                      ps_fallback: Optional[Dict[str, str]] = None,
                      skip_existing: bool = False,
-                     freq: Optional[str] = None) -> int:
+                     freq: Optional[str] = None,
+                     existing_dirs: Optional[List[str]] = None) -> int:
     """
     Main entry point for CMORization workflow, steering all routines in this file.
 
@@ -1201,6 +1262,11 @@ def cmor_run_subtool(indir: str = None,
     :param freq: FRE-bronx frequency of the input data, e.g. 'monthly'. For CMIP7 it sets the dataset's
                  ``frequency``, see ``rewrite_netcdf_file_var``. If None, the exp config's is used.
     :type freq: str, optional
+    :param existing_dirs: With ``skip_existing``, further directories to look for existing output in,
+                          e.g. an archive the outputs were moved to. Only files whose names carry this
+                          experiment's source_id, experiment_id, variant label (and, CMIP7, frequency)
+                          count there, see ``output_identity``.
+    :type existing_dirs: list of str, optional
     :raises ValueError: If required parameters are missing or inconsistent.
     :raises FileNotFoundError: If required files do not exist.
     :return: 0 if successful.
@@ -1418,6 +1484,13 @@ def cmor_run_subtool(indir: str = None,
         existing_outputs = index_existing_outputs(outdir)
         fre_logger.info('skip_existing: found %d existing output file(s) under %s',
                         len(existing_outputs), outdir)
+        if existing_dirs:
+            identity = output_identity(get_json_file_data(json_exp_config), exp_overrides)
+            for existing_dir in existing_dirs:
+                found = index_existing_outputs(os.path.expandvars(existing_dir), identity)
+                fre_logger.info('skip_existing: found %d existing output file(s) of %s under %s',
+                                len(found), identity, existing_dir)
+                existing_outputs.extend(found)
 
     # now we descend into more CPU-heavy work here
     return cmorize_all_variables_in_dir( vars_to_run,

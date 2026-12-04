@@ -490,3 +490,127 @@ def test_stage_reports_missing_dmget_binary(tmp_path):
 
     with pytest.raises(FileNotFoundError, match='dmget executable not found'):
         cmor_stage_subtool(str(yamlfile), dmget_bin='/definitely/not/a/real/dmget-binary')
+
+
+# ── --continue: leave out inputs whose output already exists ─────────────────
+
+def _skip_case(tmp_path: Path, *, mip_era: str = 'CMIP6') -> tuple[Path, Path]:
+    """A staging case with an experiment config, as --continue needs to name outputs."""
+    yamlfile, input_dir = _stage_case(tmp_path, mip_era=mip_era)
+    prefixed = mip_era == 'CMIP7'
+    exp_json = tmp_path / 'exp.json'
+    exp_json.write_text(json.dumps({
+        'mip_era': mip_era, 'source_id': 'SRC', 'experiment_id': 'EXP',
+        'realization_index': 'r1' if prefixed else '1', 'initialization_index': 'i1' if prefixed else '1',
+        'physics_index': 'p1' if prefixed else '1', 'forcing_index': 'f1' if prefixed else '1',
+    }), encoding='utf-8')
+    _rewrite_yaml(yamlfile, lambda cmor: cmor.update(exp_json=str(exp_json)))
+    return yamlfile, input_dir
+
+
+def _output(root: Path, name: str) -> Path:
+    path = root / 'CMIP6' / 'CMIP' / 'SRC' / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b'x')
+    return path
+
+
+def test_collect_stage_files_continue_skips_output_in_outdir(tmp_path):
+    """An input whose output is under <outdir>/<component>/<table> is not staged, nor its ps."""
+    yamlfile, _ = _skip_case(tmp_path)
+    _output(tmp_path / 'output' / 'atmos' / 'Amon', 'tas_Amon_SRC_EXP_r1i1p1f1_gn_199501-199912.nc')
+
+    assert collect_stage_files(str(yamlfile)) != []
+    assert collect_stage_files(str(yamlfile), skip_existing=True) == []
+
+
+def test_collect_stage_files_continue_skips_output_in_existing_dir(tmp_path):
+    """An archived output of this experiment counts; another member's does not."""
+    yamlfile, input_dir = _skip_case(tmp_path)
+    archive = tmp_path / 'archive'
+    other = _output(archive, 'tas_Amon_SRC_EXP_r2i1p1f1_gn_199501-199912.nc')
+
+    expected = sorted([str((input_dir / 'atmos.199501-199912.ps.nc').resolve()),
+                       str((input_dir / 'atmos.199501-199912.temp.nc').resolve())])
+    assert collect_stage_files(str(yamlfile), skip_existing=True,
+                               existing_dirs=[str(archive)]) == expected
+
+    other.rename(other.with_name('tas_Amon_SRC_EXP_r1i1p1f1_gn_199501-199912.nc'))
+    assert collect_stage_files(str(yamlfile), skip_existing=True,
+                               existing_dirs=[str(archive)]) == []
+    # only with --continue
+    assert collect_stage_files(str(yamlfile), existing_dirs=[str(archive)]) == expected
+
+
+def test_collect_stage_files_continue_drops_ps_component_files_of_done_dates(tmp_path):
+    """A ps_component file is staged only for date ranges some input still needs."""
+    yamlfile, input_dir = _skip_case(tmp_path)
+    _rewrite_yaml(yamlfile, lambda cmor: cmor.update(start=None, stop=None))
+    ps_dir = tmp_path / 'pp' / 'atmos_ps' / 'ts' / 'monthly' / '5yr'
+    ps_dir.mkdir(parents=True)
+    for name in ('atmos_ps.199501-199912.ps.nc', 'atmos_ps.200001-200412.ps.nc'):
+        (ps_dir / name).touch()
+    _rewrite_yaml(yamlfile, lambda cmor: cmor['table_targets'][0].update(ps_component='atmos_ps'))
+    archive = tmp_path / 'archive'
+    for dates in ('199001-199412', '199501-199912'):
+        _output(archive, f'tas_Amon_SRC_EXP_r1i1p1f1_gn_{dates}.nc')
+
+    assert collect_stage_files(str(yamlfile), skip_existing=True, existing_dirs=[str(archive)]) == [
+        str((input_dir / 'atmos.200001-200412.temp.nc').resolve()),
+        str((ps_dir / 'atmos_ps.200001-200412.ps.nc').resolve()),
+    ]
+
+
+def test_collect_stage_files_continue_cmip7_matches_frequency(tmp_path):
+    """A CMIP7 output counts only with the table target's frequency in its name."""
+    yamlfile, _ = _skip_case(tmp_path, mip_era='CMIP7')
+    archive = tmp_path / 'archive'
+    daily = _output(archive, 'tas_tavg-u-hxy-u_day_glb_gn_SRC_EXP_r1i1p1f1_199501-199912.nc')
+    assert collect_stage_files(str(yamlfile), skip_existing=True, existing_dirs=[str(archive)]) != []
+
+    daily.rename(daily.with_name('tas_tavg-u-hxy-u_mon_glb_gn_SRC_EXP_r1i1p1f1_199501-199912.nc'))
+    assert collect_stage_files(str(yamlfile), skip_existing=True, existing_dirs=[str(archive)]) == []
+
+
+def test_collect_stage_files_continue_keeps_cmip7_multi_brand_variables(tmp_path):
+    """Which of several brands an input gets needs its header, so it is always staged."""
+    yamlfile, input_dir = _skip_case(tmp_path, mip_era='CMIP7')
+    (tmp_path / 'tables' / 'CMIP7_Amon.json').write_text(json.dumps(
+        {'variable_entry': {'tas_tavg-u-hxy-u': {}, 'tas_tmax-u-hxy-u': {}}}), encoding='utf-8')
+    archive = tmp_path / 'archive'
+    _output(archive, 'tas_tavg-u-hxy-u_mon_glb_gn_SRC_EXP_r1i1p1f1_199501-199912.nc')
+
+    assert str((input_dir / 'atmos.199501-199912.temp.nc').resolve()) in collect_stage_files(
+        str(yamlfile), skip_existing=True, existing_dirs=[str(archive)])
+
+
+def test_stage_continue_with_nothing_left_is_not_an_error(tmp_path):
+    """With --continue, finding every output already there stages nothing and succeeds."""
+    yamlfile, _ = _skip_case(tmp_path)
+    _output(tmp_path / 'output' / 'atmos' / 'Amon', 'tas_Amon_SRC_EXP_r1i1p1f1_gn_199501-199912.nc')
+
+    with patch('fremor.cmor_stage.subprocess.run') as mock_run:
+        assert cmor_stage_subtool(str(yamlfile), skip_existing=True) == []
+    mock_run.assert_not_called()
+
+
+def test_collect_stage_files_continue_uses_yaml_archive_dir(tmp_path, monkeypatch):
+    """With --continue, the yaml's directories.archive_dir counts without --existing-dir."""
+    yamlfile, _ = _skip_case(tmp_path)
+    _output(tmp_path / 'archive', 'tas_Amon_SRC_EXP_r1i1p1f1_gn_199501-199912.nc')
+    monkeypatch.setenv('ARCHIVE_ROOT', str(tmp_path))
+    _rewrite_yaml(yamlfile, lambda cmor: cmor['directories'].update(archive_dir='${ARCHIVE_ROOT}/archive'))
+
+    assert collect_stage_files(str(yamlfile), skip_existing=True) == []
+    assert collect_stage_files(str(yamlfile)) != []
+
+
+def test_yaml_archive_dir():
+    """Unset, null or blank -> None; environment variables are expanded."""
+    from fremor.cmor_helpers import yaml_archive_dir  # pylint: disable=import-outside-toplevel
+    assert yaml_archive_dir(None) is None
+    assert yaml_archive_dir({'outdir': '/o'}) is None
+    assert yaml_archive_dir({'archive_dir': None}) is None
+    assert yaml_archive_dir({'archive_dir': '  '}) is None
+    with patch.dict('os.environ', {'ARCHIVE_ROOT': '/arch'}):
+        assert yaml_archive_dir({'archive_dir': '${ARCHIVE_ROOT}/cmor'}) == '/arch/cmor'

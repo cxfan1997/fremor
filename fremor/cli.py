@@ -23,6 +23,8 @@ from .cmor_check import cmor_check_subtool
 from .cmor_map import cmor_map_subtool
 from .cmor_init import cmor_init_subtool
 from .cmor_stage import cmor_stage_subtool
+from .cmor_archive import ( cmor_archive_list_subtool, cmor_archive_move_subtool, datasets_report,
+                            format_datasets )
 
 fre_logger = logging.getLogger(__name__)
 
@@ -91,6 +93,13 @@ STOP_YEAR_HELP = 'string representing the maximum calendar year CMOR should stop
 CONTINUE_HELP='skip input files whose CMORized output already exists under the output directory, ' + \
               'and only process the missing ones. an output counts as existing when a non-empty file ' + \
               'for the same variable (and CMIP7 brand) covers the same years as the input file.'
+ARCHIVE_DIR_HELP='Archive directory. Default: the CMOR yaml\'s directories.archive_dir (with -y), ' + \
+                 'which this overrides.'
+EXISTING_DIR_HELP='with --continue, also look for existing output in this directory, e.g. an archive the ' + \
+                  'outputs were moved to. may be given more than once. since such a directory may hold other ' + \
+                  'experiments\' outputs too, only files named with this experiment\'s source_id, experiment_id, ' + \
+                  'variant label (and, for CMIP7, frequency) count. the yaml\'s directories.archive_dir, ' + \
+                  'if set, is always searched with --continue.'
 VARLIST_STRICT_MODE_HELP='if indicated, and given a table and variable names found in filenames, if none of the ' + \
                          'found variable names are in the table (sans brand if cmip7), do not write the list.'
 CONFIG_CHECK_FREQ_HELP='only map a variable to a MIP table when the actual frequency of its pp files matches ' + \
@@ -194,8 +203,13 @@ def fremor(verbose = 0, quiet = False, log_file = None):
 @click.option('--continue', 'continue_mode', is_flag = True, default = False,
               help = CONTINUE_HELP,
               required = False)
-def yaml(yamlfile, run_strict, run_one, dry_run, start, stop, print_cli_call, continue_mode):
+@click.option('--existing-dir', '--existing_dir', 'existing_dirs', type=str, multiple=True,
+              help = EXISTING_DIR_HELP,
+              required = False)
+def yaml(yamlfile, run_strict, run_one, dry_run, start, stop, print_cli_call, continue_mode, existing_dirs): # pylint: disable=too-many-arguments, too-many-positional-arguments
     """Process a self-contained CMOR YAML file and run the requested CMORization steps."""
+    if existing_dirs and not continue_mode:
+        raise click.UsageError('--existing-dir needs --continue')
     cmor_yaml_subtool(
         yamlfile = yamlfile,
         run_strict_mode = run_strict,
@@ -204,7 +218,8 @@ def yaml(yamlfile, run_strict, run_one, dry_run, start, stop, print_cli_call, co
         start = start,
         stop = stop,
         print_cli_call = print_cli_call,
-        skip_existing = continue_mode
+        skip_existing = continue_mode,
+        existing_dirs = list(existing_dirs) or None
     )
 
 
@@ -217,9 +232,17 @@ def yaml(yamlfile, run_strict, run_one, dry_run, start, stop, print_cli_call, co
               help='dmget executable name or path.')
 @click.option('--dry-run', '--dry_run', is_flag=True, default=False,
               help='List the selected files without invoking dmget.')
+@click.option('--continue', 'continue_mode', is_flag=True, default=False,
+              help='leave out the input files `fremor yaml --continue` would skip, those whose CMORized '
+                   'output already exists. a CMIP7 variable with several brands in its table is always '
+                   'staged, since telling its brand means reading the file.')
+@click.option('--existing-dir', '--existing_dir', 'existing_dirs', type=str, multiple=True,
+              help=EXISTING_DIR_HELP)
 @click.pass_context
-def stage(ctx, yamlfile, start, stop, dmget_bin, dry_run):
+def stage(ctx, yamlfile, start, stop, dmget_bin, dry_run, continue_mode, existing_dirs): # pylint: disable=too-many-arguments, too-many-positional-arguments
     """Stage all mapped archive inputs for a YAML-driven run in one dmget batch."""
+    if existing_dirs and not continue_mode:
+        raise click.UsageError('--existing-dir needs --continue')
     input_files = cmor_stage_subtool(
         yamlfile=yamlfile,
         start=start,
@@ -227,6 +250,8 @@ def stage(ctx, yamlfile, start, stop, dmget_bin, dry_run):
         dmget_bin=dmget_bin,
         dry_run=dry_run,
         log_file=ctx.find_root().params.get('log_file'),
+        skip_existing=continue_mode,
+        existing_dirs=list(existing_dirs) or None,
     )
     if dry_run:
         for input_file in input_files:
@@ -234,6 +259,83 @@ def stage(ctx, yamlfile, start, stop, dmget_bin, dry_run):
         click.echo(f'Would stage {len(input_files)} files in one dmget batch.')
     else:
         click.echo(f'Staged {len(input_files)} files in one dmget batch.')
+
+
+@fremor.group()
+def archive():
+    """Move CMORized output into an archive directory, and list the datasets it holds."""
+
+
+@archive.command('move')
+@click.option('-a', '--archive-dir', '--archive_dir', 'archive_dir', type=str, default=None,
+              help=ARCHIVE_DIR_HELP)
+@click.option('-y', '--yamlfile', type=str, default=None,
+              help='Self-contained CMOR YAML file whose outdir to archive. fremor yaml writes '
+                   '<outdir>/<component>/<table>/<CMIP dirs>/, so those first two levels are dropped.')
+@click.option('--outdir', type=str, default=None,
+              help='CMOR output directory to archive instead, e.g. fremor run\'s. Nothing above its '
+                   'CMIP directories is dropped unless --levels says so.')
+@click.option('--levels', type=click.IntRange(min=0), default=None,
+              help='Leading directory levels below the output directory to drop, so only the CMIP '
+                   'directory structure remains. Default: 2 with -y, 0 with --outdir.')
+@click.option('--overwritten-list', '--overwritten_list', type=str, default=None,
+              help='Write the archive files that were replaced to this file, one per line.')
+@click.option('--dry-run', '--dry_run', is_flag=True, default=False,
+              help='Only print what would be moved where.')
+def archive_move(archive_dir, yamlfile, outdir, levels, overwritten_list, dry_run): # pylint: disable=too-many-arguments, too-many-positional-arguments
+    """
+    Move the CMORized files of an output directory into the archive (-a, or the yaml's
+    directories.archive_dir), keeping their CMIP directory structure. Files already in the archive are replaced. Every file is checked
+    before anything is moved; two files bound for the same archive path stop the move. Across
+    filesystems a file is copied under a hidden partial name and renamed once complete. Files
+    in CMOR_tmp, and empty files, stay; the empty directories left behind are removed.
+    """
+    if (yamlfile is None) == (outdir is None):
+        raise click.UsageError('give exactly one of -y/--yamlfile and --outdir')
+    try:
+        result = cmor_archive_move_subtool(archive_dir, yamlfile=yamlfile, outdir=outdir, levels=levels,
+                                           overwritten_list=overwritten_list, dry_run=dry_run)
+    except (FileNotFoundError, ValueError) as exc:
+        raise click.ClickException(str(exc)) from exc
+    if dry_run:
+        overwritten = set(result.overwritten)
+        for src, dest in result.moved:
+            click.echo(f'{src} -> {dest}{"  (overwrites)" if dest in overwritten else ""}')
+        click.echo(f'Would archive {len(result.moved)} files to {result.archive_dir}, '
+                   f'overwriting {len(result.overwritten)}.')
+    else:
+        click.echo(f'Archived {len(result.moved)} files to {result.archive_dir}, '
+                   f'overwrote {len(result.overwritten)}.')
+
+
+@archive.command('list')
+@click.option('-a', '--archive-dir', '--archive_dir', 'archive_dir', type=str, default=None,
+              help=ARCHIVE_DIR_HELP)
+@click.option('-y', '--yamlfile', type=str, default=None,
+              help='Only list the datasets of this CMOR yaml\'s experiment and ensemble member: those '
+                   'named with its experiment config\'s source_id, experiment_id and variant label.')
+@click.option('--variable', 'variables', type=str, multiple=True,
+              help='Only list datasets of this variable_id. May be given more than once.')
+@click.option('--json', 'json_output', is_flag=True, default=False,
+              help='Print the datasets as JSON instead of a text table.')
+@click.option('-o', '--output_report', '--output-report', type=str, default=None,
+              help='Also write the datasets as JSON to this file.')
+def archive_list(archive_dir, yamlfile, variables, json_output, output_report):
+    """
+    List the datasets in the archive (-a, or the yaml's directories.archive_dir): its files grouped by directory and by filename up to
+    the date range, each with its years, file count, size and the years missing between its
+    chunks. Reads directory listings only, so files on tape are not recalled.
+    """
+    try:
+        archive_dir, datasets, identity = cmor_archive_list_subtool(archive_dir, yamlfile=yamlfile,
+                                                                    variables=variables)
+    except (FileNotFoundError, ValueError, KeyError) as exc:
+        raise click.ClickException(str(exc)) from exc
+    report = datasets_report(datasets, archive_dir, identity)
+    if output_report is not None:
+        with open(output_report, 'w', encoding='utf-8') as handle:
+            handle.write(report + '\n')
+    click.echo(report if json_output else format_datasets(datasets, archive_dir))
 
 
 @fremor.command()
@@ -495,10 +597,12 @@ def config(pp_dir, mip_tables_dir, mip_era, exp_config, output_yaml, output_dir,
                    'every variable, not just abnormal ones.')
 @click.option('--check-attrs', '--check_attrs', is_flag=True, default=False,
               help='For every one-to-one-mapped variable, also check whether a representative '
-                   'input file\'s units and cell_methods attributes match what the MIP table '
-                   'declares (e.g. catching a variable mapped from the wrong diagnostic, or an '
-                   'accumulated field mapped where an instantaneous one is expected). Only '
-                   'inspects one file\'s header per variable.')
+                   'input file\'s units, cell_methods and cell_measures attributes match what '
+                   'the MIP table declares (e.g. catching a variable mapped from the wrong '
+                   'diagnostic, or an accumulated field mapped where an instantaneous one is '
+                   'expected). cell_measures is compared by measure type (area/volume); for '
+                   'CMIP7 a variable missing from CMIP7_cell_measures.json is also flagged. '
+                   'Only inspects one file\'s header per variable.')
 @click.option('--check-range', '--check_range', is_flag=True, default=False,
               help='For every one-to-one-mapped variable, also check whether a representative '
                    'input file\'s actual data values fall within the MIP table\'s declared '
@@ -539,10 +643,11 @@ def check(tables, yamlfile, show_mapped, show_unmapped, show_multi_mapped, check
     variable, whether its pp_dir input files are present and staged, and whether their
     vertical dimension matches what the MIP table expects. Pass --check-outputs to report, for
     every one-to-one-mapped variable, whether CMOR has actually produced output for it
-    under outdir. Pass --check-attrs to check a representative input file's units and
-    cell_methods attributes against what the MIP table declares. Pass --check-range to check a
-    representative input file's actual data values against the MIP table's valid range -- this
-    reads full file contents and can be very slow, so use it sparingly. Pass --check-exp-config
+    under outdir. Pass --check-attrs to check a representative input file's units,
+    cell_methods and cell_measures attributes against what the MIP table declares. Pass
+    --check-range to check a representative input file's actual data values against the MIP
+    table's valid range -- this reads full file contents and can be very slow, so use it
+    sparingly. Pass --check-exp-config
     to check the yaml's experiment configuration JSON against the controlled vocabulary.
     For CMIP7, these file checks also cover each source of a MULTI-BRAND variable, reported
     under its branded name (e.g. ta_tavg-p39-hy-air) against that brand's table entry alone.

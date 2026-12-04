@@ -13,14 +13,15 @@ written by ``fremor config``) and a CSV listing the cases, one row per case::
 Columns:
 
 - ``case_name`` (required): tells the cases apart -- names the case's directory,
-  work dir, archive dir and slurm jobs (``CASE_NAME`` in fremor_submit_tables.py).
+  work dir and slurm jobs (``CASE_NAME`` in fremor_submit_tables.py).
   Letters, digits, ``.``, ``_`` and ``-`` only.
 - ``pp_dir``, ``outdir``: the yaml's ``directories`` entries. Missing or empty
   -> ``--pp-dir`` / ``--outdir``; with no ``--outdir``, the template yaml's outdir
   plus ``/<case_name>``.
-- ``archive_dir``, ``start``, ``stop``: passed to the submitter as ARCHIVE_DIR,
-  START and STOP. Missing or empty -> ``--archive-dir`` / the submitter's own value.
-  A case with an archive dir also gets ARCHIVE=1.
+- ``archive_dir``: the yaml's ``directories.archive_dir``, where the case's outputs
+  are archived (missing or empty -> ``--archive-dir``; with neither, the template
+  yaml's, if any). A case given an archive dir also gets ARCHIVE=1.
+- ``start``, ``stop``: passed to the submitter as START and STOP.
 - any other column: a key of the experiment config json to set, e.g.
   ``experiment_id``, ``realization_index``, ``branch_time_in_parent``. The value
   takes the type of the template's value (int / float / str). An empty cell keeps
@@ -73,8 +74,8 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 CASE_NAME_RE = re.compile(r'^[A-Za-z0-9._-]+$')
 # CSV columns that are not experiment config keys
 DIR_COLUMNS = ('pp_dir', 'outdir')
-SUBMIT_COLUMNS = {'archive_dir': 'ARCHIVE_DIR', 'start': 'START', 'stop': 'STOP'}
-RESERVED = {'case_name', *DIR_COLUMNS, *SUBMIT_COLUMNS}
+SUBMIT_COLUMNS = {'start': 'START', 'stop': 'STOP'}
+RESERVED = {'case_name', 'archive_dir', *DIR_COLUMNS, *SUBMIT_COLUMNS}
 
 
 def fill(pattern, row, what):
@@ -166,7 +167,8 @@ def main(): # pylint: disable=too-many-locals,too-many-statements,too-many-branc
                         help='CMOR outdir pattern for rows without an outdir column '
                              '(default: the template outdir + /{case_name})')
     parser.add_argument('--archive-dir',
-                        help='ARCHIVE_DIR pattern for rows without an archive_dir column')
+                        help='archive dir pattern (the yaml\'s directories.archive_dir) for rows '
+                             'without an archive_dir column')
     parser.add_argument('--jobs-root', default='${HOME}/fremor_jobs',
                         help='parent of the per-case work dirs (default: %(default)s); '
                              'a relative path is taken from the current directory')
@@ -234,6 +236,9 @@ def main(): # pylint: disable=too-many-locals,too-many-statements,too-many-branc
             if pattern is None:
                 sys.exit(f'case {name}: no {col} column value and no --{col.replace("_", "-")}')
             directories[col] = fill(pattern, row, col)
+        archive_pattern = row.get('archive_dir') or args.archive_dir
+        if archive_pattern:
+            directories['archive_dir'] = fill(archive_pattern, row, 'archive_dir')
         doc['cmor']['exp_json'] = str(exp_path)
 
         # serialize first, so a failure cannot leave half-written files behind
@@ -246,11 +251,10 @@ def main(): # pylint: disable=too-many-locals,too-many-statements,too-many-branc
         # env for this case's submission. WORK_DIR keeps ${HOME} etc. unexpanded
         env = {'CASE_NAME': name, 'FREMOR_YAML': str(yaml_path)}
         for col, var in SUBMIT_COLUMNS.items():
-            value = row.get(col) or (args.archive_dir if col == 'archive_dir' else None)
-            if value:
-                env[var] = fill(value, row, col)
-        if 'ARCHIVE_DIR' in env:
-            # an archive dir only takes effect with ARCHIVE=1
+            if row.get(col):
+                env[var] = fill(row[col], row, col)
+        if archive_pattern:
+            # the submitter takes the archive dir from the yaml; it only archives with ARCHIVE=1
             env['ARCHIVE'] = '1'
         assigns = ' '.join(f'{var}={shlex.quote(val)}' for var, val in env.items())
         submit_lines.append(

@@ -28,6 +28,7 @@ Functions
 - ``static_file_path(pp_dir, component_name)``
 - ``is_static_file(path)``
 - ``component_input_path(pp_dir, freq, component)``
+- ``yaml_archive_dir(directories)``
 - ``static_file_variables(static_file)``
 - ``create_lev_bnds(bound_these)``
 - ``get_iso_datetime_ranges(var_filenames, iso_daterange_arr, start, stop)``
@@ -473,6 +474,22 @@ def is_static_file(path: Union[str, Path]) -> bool:
     :rtype: bool
     """
     return Path(path).name.endswith('.static.nc')
+
+
+def yaml_archive_dir(directories: Optional[dict]) -> Optional[str]:
+    """
+    A cmor yaml's optional ``directories.archive_dir``, the archive its outputs are moved into
+    (see ``fremor archive``), with environment variables expanded; None if not set.
+
+    :param directories: The yaml's ``directories`` mapping.
+    :type directories: dict, optional
+    :return: The archive directory, or None.
+    :rtype: str or None
+    """
+    archive_dir = (directories or {}).get('archive_dir')
+    if archive_dir is None or not str(archive_dir).strip():
+        return None
+    return os.path.expandvars(str(archive_dir).strip())
 
 
 def component_input_path(pp_dir: Union[str, Path], freq: Optional[str], component: dict) -> str:

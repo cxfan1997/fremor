@@ -16,7 +16,7 @@ import pytest
 
 from fremor import cmor_mixer
 from fremor.cmor_mixer import (cmor_run_subtool, expected_output_prefix, find_existing_output,
-                               index_existing_outputs)
+                               index_existing_outputs, matches_output_identity, output_identity)
 
 
 ROOTDIR = 'fremor/tests/test_files'
@@ -94,6 +94,63 @@ def test_expected_output_prefix_cmip7_multi_brand_resolved_from_input():
 
 
 # ---------------------------------------------------------------------------
+# experiment identity, for directories shared with other experiments
+# ---------------------------------------------------------------------------
+
+def test_output_identity_cmip6_from_bare_indices():
+    ''' CMIP6 configs give bare indices; the frequency is not part of a CMIP6 identity '''
+    exp_cfg = {'mip_era': 'CMIP6', 'source_id': 'GFDL-ESM4', 'experiment_id': 'historical',
+               'realization_index': '3', 'initialization_index': 1, 'physics_index': '1',
+               'forcing_index': '1', 'frequency': 'mon'}
+    assert output_identity(exp_cfg) == {'source_id': 'GFDL-ESM4', 'experiment_id': 'historical',
+                                        'variant_label': 'r3i1p1f1'}
+
+
+def test_output_identity_cmip7_prefixed_indices_and_frequency_override():
+    ''' CMIP7 configs give prefixed indices, and the run's frequency overrides the config's '''
+    exp_cfg = json.loads(Path(CMIP7_EXP_CONFIG).read_text(encoding='utf-8'))
+    identity = output_identity(exp_cfg, {'frequency': 'day'})
+    assert identity == {'source_id': 'GFDL-ESM4p5', 'experiment_id': 'historical',
+                        'variant_label': 'r3i1p1f3', 'frequency': 'day'}
+
+
+@pytest.mark.parametrize('key, value', [('source_id', ''), ('experiment_id', None),
+                                        ('physics_index', 'px')])
+def test_output_identity_rejects_incomplete_config(key, value):
+    ''' without every identifier, outputs of other experiments cannot be told apart '''
+    exp_cfg = {'mip_era': 'CMIP6', 'source_id': 'S', 'experiment_id': 'E', 'realization_index': '1',
+               'initialization_index': '1', 'physics_index': '1', 'forcing_index': '1', key: value}
+    with pytest.raises(ValueError, match=key):
+        output_identity(exp_cfg)
+
+
+def test_matches_output_identity():
+    ''' every identifier must be a whole field; a sub-experiment prefix is allowed '''
+    identity = {'source_id': 'GFDL-ESM4', 'experiment_id': 'historical', 'variant_label': 'r1i1p1f1'}
+    assert matches_output_identity(
+        Path('tas_Amon_GFDL-ESM4_historical_r1i1p1f1_gn_185001-185412.nc'), identity)
+    assert matches_output_identity(
+        Path('tas_Amon_GFDL-ESM4_historical_s1960-r1i1p1f1_gn_185001-185412.nc'), identity)
+    assert not matches_output_identity(
+        Path('tas_Amon_GFDL-ESM4_historical_r11i1p1f1_gn_185001-185412.nc'), identity)
+    assert not matches_output_identity(
+        Path('tas_Amon_GFDL-ESM4_hist-nat_r1i1p1f1_gn_185001-185412.nc'), identity)
+    cmip7 = {**identity, 'frequency': 'mon'}
+    assert matches_output_identity(
+        Path('tas_tavg-h2m-hxy-u_mon_glb_g99_GFDL-ESM4_historical_r1i1p1f1_185001-185412.nc'), cmip7)
+    assert not matches_output_identity(
+        Path('tas_tavg-h2m-hxy-u_day_glb_g99_GFDL-ESM4_historical_r1i1p1f1_18500101-18541231.nc'), cmip7)
+
+
+def test_index_existing_outputs_filters_by_identity(tmp_path):
+    ''' with an identity, only that experiment's files are listed '''
+    identity = {'source_id': 'S', 'experiment_id': 'E', 'variant_label': 'r1i1p1f1'}
+    mine = _touch(tmp_path / 'CMIP6' / 'a' / 'tas_Amon_S_E_r1i1p1f1_gn_185001-185412.nc')
+    _touch(tmp_path / 'CMIP6' / 'b' / 'tas_Amon_S_E_r2i1p1f1_gn_185001-185412.nc')
+    assert index_existing_outputs(str(tmp_path), identity) == [mine]
+
+
+# ---------------------------------------------------------------------------
 # real CMORization, run twice
 # ---------------------------------------------------------------------------
 
@@ -142,6 +199,45 @@ def test_skip_existing_rerun_skips_done_files(sos_run, tmp_path, table_config, e
     assert len(index_existing_outputs(sos_run['outdir'])) == 1
 
 
+@pytest.mark.parametrize('table_config, exp_config, grid_label, nom_res', [
+    (CMIP6_TABLE_CONFIG, EXP_CONFIG, 'gr', '10000 km'),
+    (CMIP7_TABLE_CONFIG, CMIP7_EXP_CONFIG, 'g010', '100 km'),
+], ids=['cmip6', 'cmip7'])
+def test_skip_existing_finds_output_moved_to_existing_dir(sos_run, tmp_path, table_config, exp_config, # pylint: disable=redefined-outer-name, too-many-arguments, too-many-positional-arguments
+                                                          grid_label, nom_res):
+    ''' an output moved out of outdir into an archive is found there by existing_dirs, but only
+    for the experiment and member it belongs to '''
+    local_exp = tmp_path / 'exp.json'
+    shutil.copy(exp_config, local_exp)
+    run_kwargs = {'indir': sos_run['indir'], 'json_var_list': sos_run['varlist'],
+                  'json_table_config': table_config, 'json_exp_config': str(local_exp),
+                  'outdir': sos_run['outdir'], 'grid': 'FOO_BAR_PLACEHOLD',
+                  'grid_label': grid_label, 'nom_res': nom_res, 'calendar_type': 'julian'}
+    assert cmor_run_subtool(**run_kwargs) == 0
+
+    # archive it the way the slurm submitter does: drop the leading levels, keep the CMIP dirs
+    archive = tmp_path / 'archive'
+    output = index_existing_outputs(sos_run['outdir'])[0]
+    archived = archive / output.relative_to(sos_run['outdir'])
+    archived.parent.mkdir(parents=True)
+    shutil.move(output, archived)
+    assert not index_existing_outputs(sos_run['outdir'])
+
+    with patch('fremor.cmor_mixer.rewrite_netcdf_file_var',
+               wraps=cmor_mixer.rewrite_netcdf_file_var) as mock_rewrite:
+        assert cmor_run_subtool(**run_kwargs, skip_existing=True, existing_dirs=[str(archive)]) == 0
+    mock_rewrite.assert_not_called()
+
+    # another ensemble member's run does not count this member's archived output
+    exp_cfg = json.loads(local_exp.read_text(encoding='utf-8'))
+    exp_cfg['realization_index'] = 'r7' if exp_cfg['mip_era'] == 'CMIP7' else '7'
+    local_exp.write_text(json.dumps(exp_cfg), encoding='utf-8')
+    with patch('fremor.cmor_mixer.rewrite_netcdf_file_var',
+               wraps=cmor_mixer.rewrite_netcdf_file_var) as mock_rewrite:
+        assert cmor_run_subtool(**run_kwargs, skip_existing=True, existing_dirs=[str(archive)]) == 0
+    mock_rewrite.assert_called_once()
+
+
 # ---------------------------------------------------------------------------
 # plumbing from fremor yaml
 # ---------------------------------------------------------------------------
@@ -167,5 +263,34 @@ def test_yaml_subtool_passes_skip_existing(tmp_path, skip_existing):
     }}), encoding='utf-8')
 
     with patch('fremor.cmor_yamler.cmor_run_subtool') as mock_run:
-        cmor_yaml_subtool(yamlfile=str(yamlfile), skip_existing=skip_existing)
+        cmor_yaml_subtool(yamlfile=str(yamlfile), skip_existing=skip_existing,
+                          existing_dirs=['/archive/a'] if skip_existing else None)
     assert mock_run.call_args.kwargs['skip_existing'] is skip_existing
+    assert mock_run.call_args.kwargs['existing_dirs'] == (['/archive/a'] if skip_existing else None)
+
+
+@pytest.mark.parametrize('skip_existing', [True, False])
+def test_yaml_subtool_adds_yaml_archive_dir(tmp_path, skip_existing):
+    ''' with skip_existing, the yaml's directories.archive_dir is searched first, once '''
+    from fremor.cmor_yamler import cmor_yaml_subtool  # pylint: disable=import-outside-toplevel
+    pp_dir = tmp_path / 'pp'
+    (pp_dir / 'ocean' / 'ts' / 'monthly' / '5yr').mkdir(parents=True)
+    table_dir = tmp_path / 'tables'
+    table_dir.mkdir()
+    (table_dir / 'CMIP6_Omon.json').write_text(json.dumps({'variable_entry': {}}), encoding='utf-8')
+    yamlfile = tmp_path / 'cmor.yaml'
+    yamlfile.write_text(json.dumps({'cmor': {
+        'mip_era': 'CMIP6', 'exp_json': str(Path(EXP_CONFIG).resolve()),
+        'directories': {'pp_dir': str(pp_dir), 'table_dir': str(table_dir),
+                        'outdir': str(tmp_path / 'out'), 'archive_dir': '/archive/yaml'},
+        'table_targets': [{'table_name': 'Omon', 'freq': 'monthly', 'gridding': None,
+                           'target_components': [{'component_name': 'ocean', 'chunk': 'P5Y',
+                                                  'data_series_type': 'ts',
+                                                  'variable_list': str(tmp_path / 'v.json')}]}],
+    }}), encoding='utf-8')
+
+    with patch('fremor.cmor_yamler.cmor_run_subtool') as mock_run:
+        cmor_yaml_subtool(yamlfile=str(yamlfile), skip_existing=skip_existing,
+                          existing_dirs=['/archive/yaml', '/archive/extra'] if skip_existing else None)
+    assert mock_run.call_args.kwargs['existing_dirs'] == \
+        (['/archive/yaml', '/archive/extra'] if skip_existing else None)

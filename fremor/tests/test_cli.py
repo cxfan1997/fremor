@@ -24,7 +24,6 @@ import tempfile
 from unittest.mock import patch
 
 from click.testing import CliRunner
-import pytest
 import yaml
 
 from fremor import __version__
@@ -44,37 +43,6 @@ LOG_INFO_LINE = '[ INFO:                  cli.py:                  fremor] ' + \
                 'fre_file_handler added to base_fre_logger\n'
 LOG_DEBUG_LINE = '[DEBUG:                  cli.py:                  fremor] ' + \
                  'click entry-point function call done.\n'
-
-
-@pytest.fixture(autouse=True)
-def _restore_base_fre_logger_state():
-    """
-    Every `runner.invoke(fremor, ...)` call runs the `fremor` group callback (cli.py)
-    before any subcommand-level argument parsing/errors are even considered -- click
-    invokes the group's callback, then builds the subcommand context -- so it
-    unconditionally mutates the shared, module-level 'fremor' logger: it calls
-    `base_fre_logger.setLevel(...)` and, when `-l/--log_file` is given, permanently
-    attaches a new FileHandler to it.
-
-    That logger is the common ancestor of every `fremor.*` module logger, so without
-    resetting it here, whichever invocation happens to run last in this file decides the
-    effective log level (and leaves stray file handlers attached) for every other test
-    module that runs afterwards in the same pytest session -- e.g. caplog-based tests
-    elsewhere expecting INFO/DEBUG records go silently empty if the last CLI invocation
-    here left the level at logging.WARNING (see issue where test_cmor_find_subtool.py and
-    test_cmor_yamler_subtool.py caplog assertions failed only when run after this file).
-    """
-    base_fre_logger = logging.getLogger('fremor')
-    original_level = base_fre_logger.level
-    original_handlers = list(base_fre_logger.handlers)
-    try:
-        yield
-    finally:
-        for handler in list(base_fre_logger.handlers):
-            if handler not in original_handlers:
-                base_fre_logger.removeHandler(handler)
-                handler.close()
-        base_fre_logger.setLevel(original_level)
 
 
 # ── setup ──────────────────────────────────────────────────────────────────
@@ -216,6 +184,7 @@ def test_cli_fremor_yaml_case1(mock_subtool, tmp_path):
         stop=None,
         print_cli_call=True,
         skip_existing=False,
+        existing_dirs=None,
     )
 
 
@@ -229,6 +198,32 @@ def test_cli_fremor_yaml_continue(mock_subtool, tmp_path):
 
     assert result.exit_code == 0
     assert mock_subtool.call_args.kwargs['skip_existing'] is True
+
+
+@patch('fremor.cli.cmor_yaml_subtool')
+def test_cli_fremor_yaml_existing_dir(mock_subtool, tmp_path):
+    """ fremor yaml --continue --existing-dir A --existing-dir B passes both directories """
+    dummy_yaml = tmp_path / 'cmor.yaml'
+    dummy_yaml.write_text('placeholder', encoding='utf-8')
+
+    result = runner.invoke(fremor, args=['yaml', '--continue', '-y', str(dummy_yaml),
+                                         '--existing-dir', '/archive/a', '--existing_dir', '/archive/b'])
+
+    assert result.exit_code == 0
+    assert mock_subtool.call_args.kwargs['existing_dirs'] == ['/archive/a', '/archive/b']
+
+
+@patch('fremor.cli.cmor_yaml_subtool')
+def test_cli_fremor_yaml_existing_dir_needs_continue(mock_subtool, tmp_path):
+    """ --existing-dir without --continue is a usage error """
+    dummy_yaml = tmp_path / 'cmor.yaml'
+    dummy_yaml.write_text('placeholder', encoding='utf-8')
+
+    result = runner.invoke(fremor, args=['yaml', '-y', str(dummy_yaml), '--existing-dir', '/archive/a'])
+
+    assert result.exit_code != 0
+    assert '--existing-dir needs --continue' in result.output
+    mock_subtool.assert_not_called()
 
 
 # ── fremor stage ───────────────────────────────────────────────────
@@ -261,7 +256,37 @@ def test_cli_fremor_stage_dry_run(mock_subtool, tmp_path):
         dmget_bin='/usr/local/bin/dmget',
         dry_run=True,
         log_file=None,
+        skip_existing=False,
+        existing_dirs=None,
     )
+
+
+@patch('fremor.cli.cmor_stage_subtool')
+def test_cli_fremor_stage_continue_existing_dir(mock_subtool, tmp_path):
+    """fremor stage --continue --existing-dir forwards both."""
+    yamlfile = tmp_path / 'cmor.yaml'
+    yamlfile.touch()
+    mock_subtool.return_value = []
+
+    result = runner.invoke(fremor, args=['stage', '-y', str(yamlfile), '--dry_run', '--continue',
+                                         '--existing-dir', '/archive/a'])
+
+    assert result.exit_code == 0
+    assert 'Would stage 0 files' in result.output
+    assert mock_subtool.call_args.kwargs['skip_existing'] is True
+    assert mock_subtool.call_args.kwargs['existing_dirs'] == ['/archive/a']
+
+
+@patch('fremor.cli.cmor_stage_subtool')
+def test_cli_fremor_stage_existing_dir_needs_continue(mock_subtool, tmp_path):
+    """--existing-dir without --continue is a usage error."""
+    yamlfile = tmp_path / 'cmor.yaml'
+    yamlfile.touch()
+
+    result = runner.invoke(fremor, args=['stage', '-y', str(yamlfile), '--existing-dir', '/archive/a'])
+
+    assert result.exit_code != 0
+    mock_subtool.assert_not_called()
 
 
 @patch('fremor.cli.cmor_stage_subtool')

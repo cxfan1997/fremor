@@ -538,6 +538,7 @@ Prepare the CMOR YAML (``cmor_yamls/ocean_cmor.yaml``):
        pp_dir: "/path/to/pp"
        table_dir: "/path/to/cmip6-cmor-tables/Tables"
        outdir: "/path/to/cmor/output"
+       # archive_dir: "/path/to/archive"   # optional, see `fremor archive`
 
      table_targets:
        - table_name: "Omon"

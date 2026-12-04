@@ -4,6 +4,7 @@ Shared fixtures for fremor/tests CLI integration tests.
 
 from datetime import date
 import json
+import logging
 from pathlib import Path
 import shutil
 import subprocess
@@ -12,6 +13,41 @@ import tempfile
 import pytest
 
 import fremor
+
+
+# ── logging state ───────────────────────────────────────────────────────────
+
+@pytest.fixture(autouse=True)
+def _restore_base_fre_logger_state():
+    """
+    Every `runner.invoke(fremor, ...)` call runs the `fremor` group callback (cli.py)
+    before any subcommand-level argument parsing/errors are even considered -- click
+    invokes the group's callback, then builds the subcommand context -- so it
+    unconditionally mutates the shared, module-level 'fremor' logger: it calls
+    `base_fre_logger.setLevel(...)` and, when `-l/--log_file` is given, permanently
+    attaches a new FileHandler to it.
+
+    That logger is the common ancestor of every `fremor.*` module logger, so without
+    resetting it after each test, whichever invocation happens to run last in a test module
+    decides the
+    effective log level (and leaves stray file handlers attached) for every other test
+    module that runs afterwards in the same pytest session -- e.g. caplog-based tests
+    elsewhere expecting INFO/DEBUG records go silently empty if the last CLI invocation
+    left the level at logging.WARNING (see issue where test_cmor_find_subtool.py and
+    test_cmor_yamler_subtool.py caplog assertions failed only when run after a module
+    invoking the CLI). Every test gets it, so any module may invoke the CLI.
+    """
+    base_fre_logger = logging.getLogger('fremor')
+    original_level = base_fre_logger.level
+    original_handlers = list(base_fre_logger.handlers)
+    try:
+        yield
+    finally:
+        for handler in list(base_fre_logger.handlers):
+            if handler not in original_handlers:
+                base_fre_logger.removeHandler(handler)
+                handler.close()
+        base_fre_logger.setLevel(original_level)
 
 
 # ── path constants ──────────────────────────────────────────────────────────

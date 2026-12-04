@@ -55,7 +55,10 @@ job waits in the queue. Each table's job does the following:
 
 1. **Lists its input files**, including any `ps` files that hybrid-sigma variables
    need. It writes the list to `input_files.txt`. In `MODE=yaml` the list comes from
-   `fremor stage --dry_run`.
+   `fremor stage --dry_run`. Inputs whose output already exists are left out when
+   resuming, and with `ARCHIVE=1` also when their output is in the archive
+   ([details](#skipping-outputs-already-in-the-archive)). If that leaves nothing, the
+   job goes straight on to CMORizing, which then has nothing to do.
 2. **Checks that every file exists**, whether on disk or as a tape stub. Missing files
    go to `missing_files.txt` and the job stops.
 3. **Recalls offline files from tape** with `dmget`, `DMGET_BATCH` files per call. It
@@ -67,8 +70,8 @@ job waits in the queue. Each table's job does the following:
 6. **CMORizes** with `fremor yaml` (MODE=yaml) or `fremor run` (MODE=run).
 7. *(MODE=yaml, `POSTCHECK=1`)* runs `fremor check <table> --check-outputs`. Like the
    pre-check, it only warns.
-8. *(`ARCHIVE=1`)* moves the finished `.nc` files into `ARCHIVE_DIR` (see
-   [Archiving outputs](#archiving-outputs)).
+8. *(`ARCHIVE=1`)* moves the finished `.nc` files into the archive with
+   `fremor archive move` (see [Archiving outputs](#archiving-outputs)).
 9. **Writes a `DONE` marker.** This marker is how a resubmission tells finished tables
    apart.
 
@@ -94,6 +97,7 @@ You need two working inputs.
       pp_dir: '/archive/me/my_exp/pp'      # post-processing root: <pp_dir>/<component>/ts/<freq>/<chunk>/
       table_dir: '/path/to/cmip6-cmor-tables/Tables'
       outdir: '/work/me/cmor_out'
+      archive_dir: '/archive/me/cmor'      # optional: where ARCHIVE=1 moves the outputs
     table_targets:               # one or more entries per MIP table
       - table_name: Amon
         freq: monthly
@@ -102,7 +106,7 @@ You need two working inputs.
         # ...
   ```
 
-  `pp_dir`, `table_dir`, `outdir`, `exp_json` and the variable-list paths may contain
+  `pp_dir`, `table_dir`, `outdir`, `archive_dir`, `exp_json` and the variable-list paths may contain
   environment variables such as `${HOME}`. fremor expands them when it runs.
 
 Then:
@@ -138,7 +142,7 @@ other setting has to be edited in the file.
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `CASE_NAME` [env] | *(empty)* | Short name telling cases (experiments, ensemble members) apart, e.g. `esm4_hist_r1`. It's added to the default `WORK_DIR`, `ARCHIVE_DIR` and `OUTDIR`, to Slurm job names (`fremor_<CASE_NAME>_<table>`) and to log lines. Allowed characters: letters, digits, `.`, `_`, `-`. If empty, it's left out everywhere. |
+| `CASE_NAME` [env] | *(empty)* | Short name telling cases (experiments, ensemble members) apart, e.g. `esm4_hist_r1`. It's added to the default `WORK_DIR` and `OUTDIR`, to values wrapped in `in_case()`, to Slurm job names (`fremor_<CASE_NAME>_<table>`) and to log lines. Allowed characters: letters, digits, `.`, `_`, `-`. If empty, it's left out everywhere. |
 | `ENV_SETUP` | `module load fremor` | Bash code that makes `fremor` available. It's copied into every job script, and run once on the login node as a check. For conda: `'source /path/to/miniforge3/etc/profile.d/conda.sh && conda activate fremor'`. |
 | `MODE` [env] | `yaml` | `yaml`: run `fremor yaml` on per-table copies of a CMOR yaml. `run`: run `fremor run` on explicit per-table targets ([see below](#moderun-without-a-cmor-yaml)). |
 | `WORK_DIR` [env] | `~/fremor_jobs/[<CASE_NAME>/]<timestamp>` | Scratch area for per-table yamls, job scripts, file lists and logs ([layout](#the-work-directory)). It must be new or empty, unless you're resuming it or pass `--overwrite`. |
@@ -179,9 +183,10 @@ other setting has to be edited in the file.
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `ARCHIVE` [env] | `0` | `1` CMORizes into a temporary outdir, then moves the results into `ARCHIVE_DIR`. |
-| `ARCHIVE_DIR` [env] | `/path/to/archive[/<CASE_NAME>]` | Final home of the CMORized files. Remove the `CASE_NAME` part of the default to put all cases into one shared directory tree. |
+| `ARCHIVE` [env] | `0` | `1` CMORizes into a temporary outdir, then moves the results into the archive. |
+| `ARCHIVE_DIR` [env] | *(empty)* = the yaml's `archive_dir` | Final home of the CMORized files. If empty, MODE=yaml uses `directories.archive_dir` of `FREMOR_YAML`; a value set here or in the environment overrides it. MODE=run needs it set. One archive can hold every case, since outputs are told apart by experiment and member; `in_case('/path')` keeps cases apart instead. |
 | `ARCHIVE_TMP_ROOT` [env] | *(empty)* = `WORK_DIR` | Parent of the per-table temporary outdirs (`<root>/<table>/outdir`). |
+| `SKIP_ARCHIVED` [env] | `1` | MODE=yaml: skip chunks whose output is already in the archive, both the tape recall and the CMORization ([details](#skipping-outputs-already-in-the-archive)). `0` never looks there. Not with `--overwrite`. |
 
 ### Slurm
 
@@ -263,7 +268,8 @@ When resuming, the submitter:
 - **skips** tables that have a `DONE` marker;
 - **skips** tables whose previous job (from `JOBID`) is still queued or running;
 - resubmits everything else. In MODE=yaml it adds `fremor yaml --continue`, so chunks
-  that were already CMORized aren't redone. In MODE=run the table starts over;
+  that were already CMORized aren't redone, and `fremor stage --continue`, so their
+  inputs aren't recalled from tape again. In MODE=run the table starts over;
 - appends to `HISTORY`.
 
 Without `--continue`, the submitter refuses to reuse a non-empty `WORK_DIR`, so you
@@ -284,25 +290,85 @@ job of that `WORK_DIR` is still queued or running, since those jobs read their f
 from it; wait for them or `scancel` them first. `--overwrite` and `--continue` can't
 be combined.
 
-With `ARCHIVE=1`, finished outputs are moved out of the temporary outdir, and
-`--continue` can only skip chunks that are still in that outdir. When a job fails, its
-outputs stay there for the next submission. Leave `ARCHIVE_TMP_ROOT` empty (it then
-lives inside `WORK_DIR`) or set a fixed path. Don't change it between submissions.
+With `ARCHIVE=1`, finished outputs are moved out of the temporary outdir into
+the archive, and with `SKIP_ARCHIVED=1` they're skipped there
+([details](#skipping-outputs-already-in-the-archive)). When a job fails, its outputs
+aren't archived. They stay in the temporary outdir, where `--continue` finds them. Leave
+`ARCHIVE_TMP_ROOT` empty (it then lives inside `WORK_DIR`) or set a fixed path. Don't
+change it between submissions.
 
 ## Archiving outputs
 
 With `ARCHIVE=1`, each table CMORizes into `<ARCHIVE_TMP_ROOT>/<table>/outdir`, which
-overrides the yaml's `outdir` or `OUTDIR`. After a successful run and post-check:
+overrides the yaml's `outdir` or `OUTDIR`. After a successful run and post-check, the
+job runs `fremor archive move`, so `ARCHIVE=1` needs a fremor that has it; the
+submitter checks this first. Then:
 
-- the `.nc` files move into `ARCHIVE_DIR`. The leading directories are dropped, so
+- the `.nc` files move into the archive: `ARCHIVE_DIR`, or else the yaml's
+  `directories.archive_dir`. The leading directories are dropped, so
   only the CMIP directory structure remains. MODE=yaml writes
-  `<outdir>/<component>/<table>/<CMIP dirs>/*.nc`, so `ARCHIVE_DIR` receives
+  `<outdir>/<component>/<table>/<CMIP dirs>/*.nc`, so the archive receives
   `<CMIP dirs>/*.nc`;
+- every file is checked before anything moves. Two files bound for the same archive
+  path, e.g. the same variable from two components, stop the job instead of one
+  silently replacing the other;
+- a file copied to another filesystem is renamed into place only once complete, so
+  an interrupted job can't leave a truncated file that later runs would take as done;
 - existing archive files are overwritten and listed in `archive_overwritten.txt`;
 - CMOR's `*.log` files are moved from `CMOR_tmp/` to the table's `logs/`, prefixed
   with component and table (e.g. `atmos.Amon.cmor_tas.log`). This also happens when
   fremor failed, since they contain the real error;
 - empty directories left in the temporary outdir are removed.
+
+To see what's in the archive, run `fremor archive list` (the submitter prints this
+command). It lists one line per dataset with its years, file count and size, and the
+years missing between its chunks. `-y` takes the archive from the yaml's `archive_dir`
+and limits the list to that case's experiment and member. `-a` names another
+archive, and `--variable` limits the list to some variables. It only reads directory
+listings, so nothing is recalled from tape:
+
+```bash
+fremor archive list -y /path/to/cmor.yaml
+fremor archive list -a /path/to/archive --variable tas --json > archived.json
+```
+
+To archive by hand, outside these scripts, use `fremor archive move -y cmor.yaml`,
+which moves the yaml's `outdir` into its `archive_dir` (`-a` overrides the archive).
+Add `--dry-run` to see what would move where first.
+
+### Skipping outputs already in the archive
+
+With `SKIP_ARCHIVED=1` (the default), MODE=yaml jobs look in the archive for what
+has already been produced. Each table's yaml names the archive as its
+`directories.archive_dir`, which `fremor stage --continue` and `fremor yaml --continue`
+always search. So a chunk whose output is already archived is neither recalled from
+tape nor CMORized again.
+
+- With `ARCHIVE=1`, every submission runs with `--continue`, not only resumed ones. A
+  new `WORK_DIR`, a deleted one, or a second case writing into the same archive all
+  pick up where the archive leaves off.
+- With `ARCHIVE=0`, only `--continue` submissions skip what is in the yaml's
+  `archive_dir`, e.g. outputs you archived by hand with `fremor archive move`.
+- `--overwrite` turns it off and redoes everything. `SKIP_ARCHIVED=0` removes
+  `archive_dir` from the tables' yamls, so the archive is never searched.
+
+An archived file matches an input chunk by filename. It has to have the same
+variable (and table for CMIP6, brand for CMIP7) and the same years, and it has to
+carry the experiment config's `source_id`, `experiment_id` and variant label. For
+CMIP7 it also has to carry the frequency. A shared archive can therefore hold
+many experiments and ensemble members without one being mistaken for another. Some
+limits apply:
+
+- **The grid label is not compared.** Two runs of the same experiment and member
+  that differ only in grid would count as one.
+- **A CMIP7 variable with several brands in its table** (e.g. `tas` mean/max/min) is
+  always recalled from tape. Telling which brand an input gets means reading the file.
+  `fremor yaml` still skips CMORizing it.
+- **The post-check (`POSTCHECK`)** only looks in the temporary outdir, so it reports
+  chunks that were skipped because they're archived as missing. It only warns.
+- The submitter checks whether the fremor that `ENV_SETUP` provides has
+  `--existing-dir`. If it's older, the submitter prints a warning and the jobs run as
+  before.
 
 ## MODE=run: without a CMOR yaml
 
@@ -357,7 +423,8 @@ esm4_ssp585_r1,esm4_ssp585,ssp585,1
 | --- | --- |
 | `case_name` | **Required**, unique. It names the case's files, work directory, archive directory and Slurm jobs, and it becomes `CASE_NAME`. Allowed characters: letters, digits, `.`, `_`, `-`. |
 | `pp_dir`, `outdir` | Set the yaml's `directories.pp_dir` / `outdir`. If missing, `--pp-dir` / `--outdir` are used; if there's no `--outdir` either, the template's outdir + `/<case_name>`. |
-| `archive_dir`, `start`, `stop` | Passed to the submitter as `ARCHIVE_DIR`, `START`, `STOP`. If missing, `--archive-dir` or the submitter's own setting is used. A case with an archive directory also gets `ARCHIVE=1`. |
+| `archive_dir` | Sets the yaml's `directories.archive_dir`. If missing, `--archive-dir` is used; with neither, the template's, if it has one. A case given an archive directory also gets `ARCHIVE=1`. |
+| `start`, `stop` | Passed to the submitter as `START`, `STOP`. |
 | any key of the experiment JSON | Sets that key, e.g. `experiment_id`, `realization_index`, `branch_time_in_parent`, `parent_variant_label`. The value is converted to the type of the template's value (number or string). An empty cell keeps the template's value. |
 | helper columns | A column that isn't a JSON key but appears as `{column}` in some value or pattern (like `case` above). It only fills in patterns. |
 
@@ -413,8 +480,9 @@ Check a couple of generated files before submitting.
 
 `submit_all.sh` runs `fremor_submit_tables.py` once per case in MODE=yaml, with the
 Python that ran `fremor_make_cases.py` (or `PYTHON` from the environment), setting
-`CASE_NAME`, `FREMOR_YAML`, a fixed `WORK_DIR=<jobs-root>/<case_name>`, and any
-`ARCHIVE_DIR`/`START`/`STOP` (plus `ARCHIVE=1` when `ARCHIVE_DIR` is set). The other
+`CASE_NAME`, `FREMOR_YAML`, a fixed `WORK_DIR=<jobs-root>/<case_name>`, any
+`START`/`STOP`, and `ARCHIVE=1` for a case given an archive directory. The submitter
+takes that directory from the case's yaml. The other
 Slurm, staging and archive settings still come from the submitter's config block, so
 set those there first.
 
@@ -464,7 +532,10 @@ submissions, set the same `JOB_QUEUE_FILE` for each. Dry runs don't write to the
 | `N input files missing, see missing_files.txt` | The listed files don't exist, not even on tape. |
 | `N files still offline, see offline_files.txt` | The tape recall didn't finish within `STAGE_RETRIES`. Resubmit with `--continue`, or raise `STAGE_RETRIES`. |
 | `fremor exited with N, see fremor_<table>.log` | CMORization failed. Read that log and CMOR's `*.log` files (in `logs/` with `ARCHIVE=1`, otherwise under the outdir's `CMOR_tmp/`). |
-| `unexpected output layout ...` | `ARCHIVE=1` found files where it didn't expect them. MODE=yaml expects `<outdir>/<component>/<table>/<CMIP dirs>/`. |
+| `unexpected output layout ...` | `ARCHIVE=1` found files where it didn't expect them. MODE=yaml expects `<outdir>/<component>/<table>/<CMIP dirs>/`. Nothing was moved. |
+| `several output files would be archived to the same path` | Two components of a table produced the same CMIP file. Map the variable from one component only. Nothing was moved. |
+| `ARCHIVE=1 needs fremor archive move` | The fremor that `ENV_SETUP` provides is too old. Update it, or set `ARCHIVE=0`. |
+| `ARCHIVE=1 needs ARCHIVE_DIR, or directories.archive_dir in ...` | Set `archive_dir` under `directories` in the yaml, or set `ARCHIVE_DIR`. |
 | `CSV columns neither in ... nor used as {column}` | `fremor_make_cases.py`: a CSV column is misspelled, or is meant to be a new JSON key (`--allow-new-keys`). |
 | `already exist (use --force to overwrite)` | `fremor_make_cases.py` was run again into the same `--out-dir`. |
 | `PyYAML not found for ...` | The Python running the submitter has no PyYAML. Run it with the fremor environment's Python. |

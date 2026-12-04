@@ -21,7 +21,7 @@ from pathlib import Path
 import pprint
 import logging
 import os
-from typing import Optional
+from typing import List, Optional
 
 import yaml
 
@@ -30,7 +30,7 @@ from .cmor_mixer import cmor_run_subtool
 from .cmor_reduce import varlist_target
 from .cmor_helpers import ( check_path_existence, component_input_path, is_static_component,
                             get_bronx_freq_from_mip_table, get_json_file_data,
-                            table_declares_ps, resolve_named_ps_source )
+                            table_declares_ps, resolve_named_ps_source, yaml_archive_dir )
 
 fre_logger = logging.getLogger(__name__)
 
@@ -113,7 +113,8 @@ def cmor_yaml_subtool( yamlfile: str = None,
                        stop: Optional[str] = None,
                        calendar_type: Optional[str] = None,
                        print_cli_call: bool = True,
-                       skip_existing: bool = False):
+                       skip_existing: bool = False,
+                       existing_dirs: Optional[List[str]] = None):
     """
     Main driver for CMORization using self-contained CMOR YAML configuration files.
     This routine parses the CMOR YAML, resolves and checks all required
@@ -143,6 +144,10 @@ def cmor_yaml_subtool( yamlfile: str = None,
     :param skip_existing: If True, skip input files whose CMOR output already exists under the
         table/component output directory, and only CMORize the missing ones.
     :type skip_existing: bool
+    :param existing_dirs: With ``skip_existing``, further directories (e.g. an archive) whose outputs
+        of this experiment also count as existing, see ``cmor_run_subtool``. The yaml's
+        ``directories.archive_dir``, if set, is always one of them.
+    :type existing_dirs: list of str, optional
     :raises FileNotFoundError: If required paths do not exist.
     :raises OSError: If output directories cannot be created.
     :raises ValueError: If required configuration is missing or inconsistent.
@@ -203,6 +208,12 @@ def cmor_yaml_subtool( yamlfile: str = None,
         except Exception as exc:
             raise OSError(
                 f'could not create cmorized_outdir = {cmorized_outdir} for some reason!') from exc
+
+    # with --continue, the outputs already moved into the yaml's archive also count as done
+    archive_dir = yaml_archive_dir(cmor_yaml_dict['directories'])
+    if skip_existing and archive_dir is not None:
+        existing_dirs = [archive_dir] + [d for d in existing_dirs or [] if d != archive_dir]
+        fre_logger.info('skip_existing: also looking for existing output in archive_dir = %s', archive_dir)
 
     # path to input user/experiment configuration, expected by CMOR
     json_exp_config = os.path.expandvars(
@@ -395,6 +406,7 @@ def cmor_yaml_subtool( yamlfile: str = None,
                                       f'    ps_source = {ps_source} ,\n' + \
                                       f'    ps_fallback = {ps_fallback} ,\n' + \
                                       f'    skip_existing = {skip_existing} ,\n' + \
+                                      f'    existing_dirs = {existing_dirs} ,\n' + \
                                       f'    freq = {component_freq}' + \
                                        ')\n' )
             if dry_run_mode:
@@ -417,7 +429,8 @@ def cmor_yaml_subtool( yamlfile: str = None,
                     ps_source = ps_source ,
                     ps_fallback = ps_fallback ,
                     skip_existing = skip_existing ,
-                    freq = component_freq
+                    freq = component_freq ,
+                    existing_dirs = existing_dirs
                 )
             except Exception as exc: #uncovered
                 fre_logger.warning(

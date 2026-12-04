@@ -11,6 +11,7 @@ workflows are supported. Available subcommands:
 * ``fremor run`` — Rewrite individual directories of netCDF files
 * ``fremor yaml`` — Process multiple directories/tables using YAML configuration
 * ``fremor stage`` — Recall all mapped YAML-run inputs with one batched ``dmget`` call
+* ``fremor archive`` — Move CMORized output into an archive directory, and list the datasets it holds
 * ``fremor resolve`` — Combine model + grids + cmor YAMLs into one resolved document for inspection
 * ``fremor find`` — Search MIP tables for variable definitions
 * ``fremor varlist`` — Generate variable lists from netCDF files
@@ -77,6 +78,7 @@ workflows are supported. Available subcommands:
    - ``--dry_run`` — Print planned calls without executing
    - ``--print_cli_call/--no-print_cli_call`` — In dry-run mode, print the equivalent CLI invocation (default) or the Python ``cmor_run_subtool()`` call
    - ``--continue`` — Skip input files whose CMORized output already exists under the output directory and process only the missing ones. An output counts as existing when a non-empty file for the same variable (table for CMIP6, brand for CMIP7) covers the same years as the input file; files left in ``CMOR_tmp`` are ignored
+   - ``--existing-dir TEXT`` — With ``--continue``, also look for existing output in this directory, e.g. an archive the outputs were moved to; may be given more than once. The yaml's ``directories.archive_dir``, if set, is always searched with ``--continue``, without this option. Such a directory may hold other experiments' outputs too, so a file there only counts when its name carries the experiment config's ``source_id``, ``experiment_id`` and variant label (``r<N>i<N>p<N>f<N>``), and, for CMIP7, the run's ``frequency``. The grid label is not compared
    - ``--start TEXT`` — Minimum year (YYYY)
    - ``--stop TEXT`` — Maximum year (YYYY)
 * Example: ``fremor yaml -y cmor.yaml --dry_run``
@@ -96,9 +98,59 @@ workflows are supported. Available subcommands:
    - ``--stop TEXT`` — Override the maximum year (YYYY)
    - ``--dmget_bin TEXT`` — Executable name or path (default: ``dmget``)
    - ``--dry_run`` — Print selected paths without invoking ``dmget``
+   - ``--continue`` — Leave out the inputs ``fremor yaml --continue`` would skip, those whose output already exists under ``<outdir>/<component>/<table>``, together with their ``ps`` files; a ``ps_component`` file is kept only for date ranges still to run. A CMIP7 variable with several brands in its table is always staged, since telling its brand means reading the file. Finding nothing left to stage is not an error
+   - ``--existing-dir TEXT`` — With ``--continue``, also count outputs in this directory, matched as for ``fremor yaml --existing-dir``. The yaml's ``directories.archive_dir`` always counts
 * Examples:
    - ``fremor stage -y cmor.yaml``
    - ``fremor stage -y cmor.yaml --start 2000 --stop 2014 --dry_run``
+   - ``fremor stage -y cmor.yaml --continue --existing-dir /archive/me/cmor --dry_run``
+
+``archive``
+-----------
+
+The archive is the CMOR yaml's optional ``directories.archive_dir`` (environment variables are expanded), unless ``-a/--archive-dir`` names another:
+
+.. code-block:: yaml
+
+   cmor:
+     directories:
+       outdir: "/work/me/cmor_out"
+       archive_dir: "/archive/me/cmor"   # optional
+
+``fremor archive move``
+
+* Moves the CMORized files of an output directory into the archive, keeping only their CMIP directory structure: ``fremor yaml`` writes ``<outdir>/<component>/<table>/<CMIP dirs>/``, so with ``-y`` those first two levels are dropped
+* Files already in the archive are replaced and reported as overwritten
+* Every file is checked before anything is moved: a file without the expected directory levels, or two files bound for the same archive path (e.g. the same variable from two components), stops the move
+* Across filesystems, a file is copied under a hidden partial name (``.<name>.part``) and renamed into place once complete, so an interrupted move never leaves a truncated output that ``fremor yaml --continue`` would take as done
+* Files in ``CMOR_tmp`` and empty files are left in place; the empty directories left behind are removed
+* Minimal Syntax: ``fremor archive move (-y [yamlfile] | --outdir [dir] -a [archive_dir]) [options]``
+* Options:
+   - ``-y, --yamlfile TEXT`` — CMOR YAML file whose ``outdir`` to archive, into its ``archive_dir``
+   - ``-a, --archive-dir TEXT`` — The archive; overrides the yaml's ``archive_dir``, and is required with ``--outdir``
+   - ``--outdir TEXT`` — Output directory to archive instead, e.g. ``fremor run``'s
+   - ``--levels INTEGER`` — Leading directory levels below the output directory to drop (default: 2 with ``-y``, 0 with ``--outdir``)
+   - ``--overwritten-list TEXT`` — Write the replaced archive files to this file, one per line
+   - ``--dry-run`` — Only print what would be moved where
+* Examples:
+   - ``fremor archive move -y cmor.yaml --dry-run``
+   - ``fremor archive move -y cmor.yaml -a /archive/me/elsewhere``
+   - ``fremor archive move --outdir /work/me/cmor_out -a /archive/me/cmor``
+
+``fremor archive list``
+
+* Lists the datasets in the archive: its ``.nc`` files grouped by directory and by filename up to the date range. Each dataset gets its first and last year, file count, size, and the years missing between its chunks; time-invariant (fx) datasets show ``fx``
+* Reads directory listings only, so files on tape are not recalled. Empty files and partial copies are not counted
+* Minimal Syntax: ``fremor archive list (-y [yamlfile] | -a [archive_dir]) [options]``
+* Options:
+   - ``-y, --yamlfile TEXT`` — Only datasets of this CMOR yaml's experiment and ensemble member: those named with its experiment config's ``source_id``, ``experiment_id`` and variant label. Also gives the archive, its ``archive_dir``
+   - ``-a, --archive-dir TEXT`` — The archive; overrides the yaml's ``archive_dir``
+   - ``--variable TEXT`` — Only datasets of this ``variable_id``; may be given more than once
+   - ``--json`` — Print the datasets as JSON instead of a text table
+   - ``-o, --output_report TEXT`` — Also write the JSON report to this file
+* Examples:
+   - ``fremor archive list -a /archive/me/cmor``
+   - ``fremor archive list -y cmor.yaml --variable tas --variable pr``
 
 ``resolve``
 -----------

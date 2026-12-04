@@ -392,6 +392,7 @@ def cmor_config_subtool(
         f"      '{mip_tables_dir}'",
         '    outdir:',
         f"      '{output_dir}'",
+        "    # archive_dir: '/path/to/archive'   # optional: where `fremor archive move` puts the outputs",
         '  table_targets:',
     ]
 

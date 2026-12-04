@@ -1219,9 +1219,10 @@ def _write_table_with_attrs(tables_dir, table_name, var_entries):
     )
 
 
-def _write_input_nc_with_attrs(nc_path, local_var, units=None, cell_methods=None, values=None):
-    ''' like _write_input_nc, but sets units/cell_methods attributes on local_var and,
-    if `values` is given, writes actual data (otherwise the variable is left empty) '''
+def _write_input_nc_with_attrs(nc_path, local_var, units=None, cell_methods=None, values=None,
+                               cell_measures=None):
+    ''' like _write_input_nc, but sets units/cell_methods/cell_measures attributes on local_var
+    and, if `values` is given, writes actual data (otherwise the variable is left empty) '''
     with Dataset(str(nc_path), 'w') as ds:
         n = len(values) if values is not None else 2
         ds.createDimension('time', n)
@@ -1231,6 +1232,8 @@ def _write_input_nc_with_attrs(nc_path, local_var, units=None, cell_methods=None
             var.units = units
         if cell_methods is not None:
             var.cell_methods = cell_methods
+        if cell_measures is not None:
+            var.cell_measures = cell_measures
         if values is not None:
             var[:] = values
 
@@ -1358,6 +1361,222 @@ def test_cmor_check_subtool_attrs_unknown_when_no_files(temp_dir): # pylint: dis
 
     report = cmor_check_subtool(yamlfile=yamlfile, check_attrs=True)
     assert report['Amon']['files']['tas']['attrs']['status'] == 'unknown'
+
+
+@pytest.mark.parametrize('value, kinds', [
+    ('area: areacella', {'area'}),
+    ('area: areacello volume: volcello', {'area', 'volume'}),
+    ('volume:volcello  area:areacello', {'area', 'volume'}),
+    ('', set()),
+    (None, set()),
+    ('--MODEL', set()),
+])
+def test_cell_measure_kinds(value, kinds):
+    ''' only the measure types of a cell_measures string are kept, not the variable names '''
+    assert check_module._cell_measure_kinds(value) == kinds
+
+
+@pytest.mark.parametrize('table_values, input_value, status', [
+    (['area: areacella'], 'area: area', 'ok'),                # GFDL vs CMIP names, same type
+    (['area: areacello volume: volcello'], 'volume: volcello area: areacello', 'ok'),
+    (['area: areacello volume: volcello'], 'area: areacello', 'mismatch'),
+    (['area: areacella'], None, 'missing'),
+    ([], None, 'ok'),                                         # table declares nothing
+    (['--MODEL'], None, 'ok'),                                # CMIP6 placeholders
+    (['--OPT'], 'area: area', 'ok'),
+    ([''], 'area: area', 'ok'),
+    (['area: areacella', 'area: areacello volume: volcello'], 'area: area', 'ok'),
+])
+def test_cell_measures_status(table_values, input_value, status):
+    ''' cell_measures is compared by measure type against any of the table's values '''
+    expected = {'values': table_values, 'problem': None}
+    assert check_module._cell_measures_status(expected, input_value) == status
+
+
+def test_cell_measures_status_reports_cmip7_lookup_problem():
+    ''' a CMIP7 lookup problem is reported as-is, whatever the input has '''
+    for problem in ('not_in_lookup', 'lookup_unavailable'):
+        expected = {'values': [], 'problem': problem}
+        assert check_module._cell_measures_status(expected, 'area: area') == problem
+
+
+def test_mip_cell_measures_cmip7_lookup():
+    ''' CMIP7 cell_measures come from the lookup, matched by table/variable/brand across every
+    frequency and region; a variable with no entry for any of its brands is flagged '''
+    table_data = {
+        'Header': {'table_id': 'ocean'},
+        'variable_entry': {
+            'so_tavg-ol-hxy-sea': {'cell_measures': ''},
+            'sos_tavg-u-hxy-sea': {'cell_measures': ''},
+            'tos_tavg-u-hxy-sea': {'cell_measures': ''},
+        },
+    }
+    lookup = {
+        'ocean.so.tavg-ol-hxy-sea.mon.glb': 'area: areacello volume: volcello',
+        'ocean.so.tavg-ol-hxy-sea.day.glb': 'area: areacello volume: volcello',
+        'ocean.sos.tavg-u-hxy-sea.mon.glb': 'area: areacello',
+        # same prefix text, different variable -- must not match 'so'
+        'ocean.sosga.tavg-u-hm-sea.mon.glb': '',
+    }
+
+    assert check_module._mip_cell_measures(table_data, 'so', 'cmip7', lookup) == {
+        'values': ['area: areacello volume: volcello'], 'problem': None}
+    assert check_module._mip_cell_measures(
+        table_data, 'sos_tavg-u-hxy-sea', 'cmip7', lookup) == {
+            'values': ['area: areacello'], 'problem': None}
+    assert check_module._mip_cell_measures(table_data, 'tos', 'cmip7', lookup) == {
+        'values': [], 'problem': 'not_in_lookup',
+        'lookup_keys': ['ocean.tos.tavg-u-hxy-sea.*']}
+    assert check_module._mip_cell_measures(table_data, 'so', 'cmip7', None) == {
+        'values': [], 'problem': 'lookup_unavailable'}
+    # not in this table at all: nothing to say
+    assert check_module._mip_cell_measures(table_data, 'thetao', 'cmip7', lookup) == {
+        'values': [], 'problem': None}
+
+
+def test_load_cmip7_cell_measures(tmp_path):
+    ''' reads the lookup mapping, or None when the file is missing or malformed '''
+    good = tmp_path / 'good'
+    good.mkdir()
+    (good / check_module.CMIP7_CELL_MEASURES_FILE).write_text(
+        json.dumps({'Header': {}, 'cell_measures': {'a.b.c.mon.glb': 'area: areacella'}}),
+        encoding='utf-8')
+    bad = tmp_path / 'bad'
+    bad.mkdir()
+    (bad / check_module.CMIP7_CELL_MEASURES_FILE).write_text('{"no": "mapping"}', encoding='utf-8')
+
+    assert check_module._load_cmip7_cell_measures(str(good)) == {'a.b.c.mon.glb': 'area: areacella'}
+    assert check_module._load_cmip7_cell_measures(str(bad)) is None
+    assert check_module._load_cmip7_cell_measures(str(tmp_path / 'missing')) is None
+
+
+def _setup_cmip6_attrs_check(root, table_fields, **input_attrs):
+    ''' one CMIP6 Amon table with `tas` declaring `table_fields`, mapped one-to-one from an
+    atmos pp file carrying `input_attrs` '''
+    root = Path(root)
+    tables_dir = root / 'tables'
+    tables_dir.mkdir()
+    _write_table_with_attrs(tables_dir, 'Amon', {'tas': table_fields})
+
+    varlist_dir = root / 'varlists'
+    varlist_dir.mkdir()
+    atmos_list = varlist_dir / 'CMIP6_Amon_atmos.list'
+    atmos_list.write_text(json.dumps({'tas': 'tas'}), encoding='utf-8')
+
+    pp_dir = root / 'pp'
+    yamlfile = _write_yaml(root, [
+        _table_target('Amon', [_component_entry('atmos', atmos_list)])
+    ], table_dir=tables_dir, pp_dir=pp_dir)
+    _write_input_nc_with_attrs(_input_dir(pp_dir, 'atmos') / 'atmos.197901-198312.tas.nc',
+                               'tas', **input_attrs)
+    return yamlfile
+
+
+def test_cmor_check_subtool_attrs_cell_measures_ok(temp_dir, capsys): # pylint: disable=redefined-outer-name
+    ''' check_attrs: GFDL's own measure variable name ('area') matches the table's CMIP one
+    ('areacella') since only the measure type is compared '''
+    yamlfile = _setup_cmip6_attrs_check(temp_dir, {'cell_measures': 'area: areacella'},
+                                        cell_measures='area: area')
+
+    report = cmor_check_subtool(yamlfile=yamlfile, check_attrs=True)
+    attrs = report['Amon']['files']['tas']['attrs']
+    assert attrs['status'] == 'ok'
+    assert attrs['cell_measures'] == {'status': 'ok', 'mip_table': ['area: areacella'],
+                                      'input': 'area: area'}
+    assert 'cell_measures=' not in capsys.readouterr().out
+
+
+def test_cmor_check_subtool_attrs_cell_measures_mismatch(temp_dir, capsys): # pylint: disable=redefined-outer-name
+    ''' check_attrs: a 2D area-weighted field mapped to a variable the table weights by volume '''
+    yamlfile = _setup_cmip6_attrs_check(
+        temp_dir, {'cell_measures': 'area: areacello volume: volcello'},
+        cell_measures='area: areacello')
+
+    report = cmor_check_subtool(yamlfile=yamlfile, check_attrs=True)
+    attrs = report['Amon']['files']['tas']['attrs']
+    assert attrs['status'] == 'mismatch'
+    assert attrs['cell_measures']['status'] == 'mismatch'
+    out = capsys.readouterr().out
+    assert 'cell_measures=mismatch' in out
+    assert 'compared by measure type' in out
+
+
+def test_cmor_check_subtool_attrs_cell_measures_missing(temp_dir): # pylint: disable=redefined-outer-name
+    ''' check_attrs: table declares cell_measures but the input file has none '''
+    yamlfile = _setup_cmip6_attrs_check(temp_dir, {'cell_measures': 'area: areacella'})
+
+    report = cmor_check_subtool(yamlfile=yamlfile, check_attrs=True)
+    attrs = report['Amon']['files']['tas']['attrs']
+    assert attrs['status'] == 'mismatch'
+    assert attrs['cell_measures']['status'] == 'missing'
+
+
+def _setup_cmip7_attrs_check(root, lookup=None):
+    ''' one CMIP7 atmos table with a single brand of tas, mapped one-to-one from an atmos pp
+    file with 'area: area' cell_measures; `lookup` (if given) is written as the tables dir's
+    CMIP7_cell_measures.json '''
+    root = Path(root)
+    tables_dir = root / 'tables'
+    tables_dir.mkdir()
+    (tables_dir / 'CMIP7_atmos.json').write_text(json.dumps({
+        'Header': {'table_id': 'atmos'},
+        'variable_entry': {'tas_tavg-h2m-hxy-u': {
+            'standard_name': 'air_temperature', 'cell_measures': '',
+            'dimensions': ['longitude', 'latitude', 'time', 'height2m']}},
+    }), encoding='utf-8')
+    if lookup is not None:
+        (tables_dir / check_module.CMIP7_CELL_MEASURES_FILE).write_text(
+            json.dumps({'Header': {}, 'cell_measures': lookup}), encoding='utf-8')
+
+    varlist_dir = root / 'varlists'
+    varlist_dir.mkdir()
+    atmos_list = varlist_dir / 'CMIP7_atmos_atmos.list'
+    atmos_list.write_text(json.dumps({'tas': 'tas'}), encoding='utf-8')
+
+    pp_dir = root / 'pp'
+    yamlfile = _write_yaml(root, [
+        _table_target('atmos', [_component_entry('atmos', atmos_list)])
+    ], mip_era='cmip7', table_dir=tables_dir, pp_dir=pp_dir)
+    _write_input_nc_with_attrs(_input_dir(pp_dir, 'atmos') / 'atmos.197901-198312.tas.nc',
+                               'tas', cell_measures='area: area')
+    return yamlfile
+
+
+def test_cmor_check_subtool_attrs_cell_measures_cmip7_ok(temp_dir): # pylint: disable=redefined-outer-name
+    ''' check_attrs: CMIP7 cell_measures come from CMIP7_cell_measures.json '''
+    yamlfile = _setup_cmip7_attrs_check(
+        temp_dir, {'atmos.tas.tavg-h2m-hxy-u.mon.glb': 'area: areacella'})
+
+    report = cmor_check_subtool(yamlfile=yamlfile, check_attrs=True)
+    attrs = report['atmos']['files']['tas']['attrs']
+    assert attrs['cell_measures'] == {'status': 'ok', 'mip_table': ['area: areacella'],
+                                      'input': 'area: area'}
+
+
+def test_cmor_check_subtool_attrs_cell_measures_cmip7_not_in_lookup(temp_dir, capsys): # pylint: disable=redefined-outer-name
+    ''' check_attrs: a CMIP7 variable with no CMIP7_cell_measures.json entry is flagged --
+    fremor run would silently write an empty cell_measures for it '''
+    yamlfile = _setup_cmip7_attrs_check(
+        temp_dir, {'atmos.ts.tavg-u-hxy-u.mon.glb': 'area: areacella'})
+
+    report = cmor_check_subtool(yamlfile=yamlfile, check_attrs=True)
+    attrs = report['atmos']['files']['tas']['attrs']
+    assert attrs['status'] == 'mismatch'
+    assert attrs['cell_measures']['status'] == 'not_in_lookup'
+    assert attrs['cell_measures']['lookup_keys'] == ['atmos.tas.tavg-h2m-hxy-u.*']
+    out = capsys.readouterr().out
+    assert 'cell_measures=not_in_lookup' in out
+    assert 'fremor run would write an empty cell_measures' in out
+
+
+def test_cmor_check_subtool_attrs_cell_measures_cmip7_lookup_unavailable(temp_dir, capsys): # pylint: disable=redefined-outer-name
+    ''' check_attrs: CMIP7 tables dir without CMIP7_cell_measures.json '''
+    yamlfile = _setup_cmip7_attrs_check(temp_dir)
+
+    report = cmor_check_subtool(yamlfile=yamlfile, check_attrs=True)
+    attrs = report['atmos']['files']['tas']['attrs']
+    assert attrs['cell_measures']['status'] == 'lookup_unavailable'
+    assert 'cell_measures=lookup_unavailable' in capsys.readouterr().out
 
 
 def test_cmor_check_subtool_range_ok(temp_dir, capsys): # pylint: disable=redefined-outer-name

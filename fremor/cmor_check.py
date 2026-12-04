@@ -65,12 +65,17 @@ source of a multi-brand variable, reported under its branded name (e.g.
   mapped variables were successfully CMORized -- plus a filename-only scan
   for gaps between output chunks' date ranges. Only filenames are inspected,
   never file content. Requires the yaml's ``directories.outdir`` to be set.
-- ``check_attrs=True``: does a representative input file's ``units`` and
-  ``cell_methods`` attributes match what the MIP table declares for that
-  variable -- e.g. catching a variable mapped from the wrong diagnostic
-  (compatible dimensions, wrong quantity) or an accumulated field mapped
-  where an instantaneous one is expected. Only header metadata is inspected,
-  never array data.
+- ``check_attrs=True``: does a representative input file's ``units``,
+  ``cell_methods`` and ``cell_measures`` attributes match what the MIP table
+  declares for that variable -- e.g. catching a variable mapped from the wrong
+  diagnostic (compatible dimensions, wrong quantity) or an accumulated field
+  mapped where an instantaneous one is expected. ``cell_measures`` is compared
+  by measure type (``area``/``volume``) only, since pp files name their own
+  measure variables (``area: area``) rather than CMIP's (``area: areacella``).
+  For CMIP7 the expected value comes from ``CMIP7_cell_measures.json``, and a
+  variable with no entry there is flagged, since ``fremor run`` would write an
+  empty ``cell_measures`` for it. Only header metadata is inspected, never
+  array data.
 - ``check_range=True``: does a representative input file's actual data
   values fall within the MIP table's declared ``valid_min``/``valid_max``
   (per-value bounds) and ``ok_min_mean_abs``/``ok_max_mean_abs`` (bounds on
@@ -97,6 +102,7 @@ Functions
 """
 
 import fnmatch
+import functools
 import json
 import logging
 import os
@@ -750,8 +756,8 @@ def _vertical_dim_finding(mip_vert_tokens: list, files: list,
 
 
 # ---------------------------------------------------------------------------
-# attrs check: do the input file's 'units' and 'cell_methods' attributes
-# match what the MIP table declares for that variable? Only header metadata
+# attrs check: do the input file's 'units', 'cell_methods' and 'cell_measures'
+# attributes match what the MIP table declares for that variable? Only header metadata
 # is inspected, never array data.
 # ---------------------------------------------------------------------------
 
@@ -776,13 +782,101 @@ def _attr_status(mip_values: list, input_value: Optional[str]) -> str:
     return 'ok' if _normalize_attr_value(input_value) in normalized_targets else 'mismatch'
 
 
-def _input_attrs(nc_path: str, local_var: str) -> Union[dict, object]:
-    """Best-effort read of an input file's 'units' and 'cell_methods' attributes for
-    local_var. Only header metadata is inspected, never array data.
+# CMIP6 table cell_measures placeholders meaning "chosen by the modeling group", "optional" or
+# "unstructured grid" rather than a measure the input must carry -- nothing to compare against.
+_CELL_MEASURES_PLACEHOLDERS = {'--MODEL', '--OPT', '--UGRID'}
 
-    :return: ``{'units': ..., 'cell_methods': ...}`` (either may be None if the attribute
-        isn't present), or ``_INSPECTION_ERROR`` if the file exists but can't be opened/read
-        (e.g. corrupt netCDF) or doesn't contain local_var.
+# CMIP7 tables leave every variable_entry's cell_measures empty; the values CMOR writes come
+# from this file in the MIP tables directory, keyed '{table_id}.{var}.{brand}.{freq}.{region}'
+# (see cmor_mixer._cmip7_cell_measures_key).
+CMIP7_CELL_MEASURES_FILE = 'CMIP7_cell_measures.json'
+
+
+def _cell_measure_kinds(value: Optional[str]) -> frozenset:
+    """The measure types ('area', 'volume') named in a CF ``cell_measures`` string, e.g.
+    'area: areacello volume: volcello' -> {'area', 'volume'}. The measure variable names are
+    deliberately ignored: GFDL pp files name theirs after the model's own fields ('area',
+    'soil_area', ...), not the CMIP measure variables ('areacella', 'areacello', ...) CMOR
+    references in the output."""
+    return frozenset(re.findall(r'(\w+):', str(value or '')))
+
+
+@functools.lru_cache(maxsize=None)
+def _load_cmip7_cell_measures(tables_dir: str) -> Optional[dict]:
+    """The ``cell_measures`` mapping of ``CMIP7_cell_measures.json`` in `tables_dir`, or None
+    if the file is missing or unreadable (``fremor run`` would then fail for CMIP7)."""
+    path = Path(tables_dir) / CMIP7_CELL_MEASURES_FILE
+    try:
+        with open(path, 'r', encoding='utf-8') as handle:
+            return json.load(handle)['cell_measures']
+    except (OSError, ValueError, KeyError, TypeError):
+        fre_logger.debug('could not read cell_measures from %s', path, exc_info=True)
+        return None
+
+
+def _mip_cell_measures(table_data: dict, var: str, mip_era: str,
+                       cmip7_lookup: Optional[dict] = None) -> dict:
+    """What ``cell_measures`` CMOR will write for `var`.
+
+    For CMIP6/CMIP6Plus that's the variable_entry's own ``cell_measures``. For CMIP7 it's every
+    ``CMIP7_cell_measures.json`` value (`cmip7_lookup`) keyed under one of `var`'s brands in
+    this table, across all frequencies and regions -- the frequency and region ``fremor run``
+    keys on come from the experiment config at run time.
+
+    :return: ``{'values': [...], 'problem': None}``; for CMIP7, `problem` is
+        'lookup_unavailable' if the lookup file couldn't be read, or 'not_in_lookup' (with the
+        searched ``lookup_keys``) if no brand of `var` has an entry -- ``fremor run`` would then
+        write an empty ``cell_measures``.
+    """
+    if mip_era.lower() != 'cmip7':
+        return {'values': _mip_variable_field_values(table_data, var, mip_era, 'cell_measures'),
+                'problem': None}
+
+    keys = _matching_variable_keys(table_data.get('variable_entry', {}), var, mip_era)
+    if not keys:
+        return {'values': [], 'problem': None}
+    if cmip7_lookup is None:
+        return {'values': [], 'problem': 'lookup_unavailable'}
+
+    table_id = (table_data.get('Header') or {}).get('table_id', '')
+    prefixes = tuple(f"{table_id}.{key.replace('_', '.', 1)}." for key in keys)
+    matched = [value for lookup_key, value in cmip7_lookup.items()
+               if lookup_key.startswith(prefixes)]
+    if not matched:
+        return {'values': [], 'problem': 'not_in_lookup',
+                'lookup_keys': [f'{prefix}*' for prefix in prefixes]}
+    values = []
+    for value in matched:
+        if value and value not in values:
+            values.append(value)
+    return {'values': values, 'problem': None}
+
+
+def _cell_measures_status(expected: dict, input_value: Optional[str]) -> str:
+    """The cell_measures check status. Unlike units/cell_methods, values are compared by
+    measure type only (see ``_cell_measure_kinds``): 'ok' if the table declares no real
+    measure, or the input names the same measure types as one of the table's values;
+    'missing' if the input has no cell_measures at all; else 'mismatch' -- or the CMIP7
+    lookup `problem` from ``_mip_cell_measures``."""
+    if expected.get('problem'):
+        return expected['problem']
+    target_kinds = {_cell_measure_kinds(value) for value in expected['values']
+                    if value.strip() not in _CELL_MEASURES_PLACEHOLDERS}
+    target_kinds.discard(frozenset())
+    if not target_kinds:
+        return 'ok'
+    if not input_value:
+        return 'missing'
+    return 'ok' if _cell_measure_kinds(input_value) in target_kinds else 'mismatch'
+
+
+def _input_attrs(nc_path: str, local_var: str) -> Union[dict, object]:
+    """Best-effort read of an input file's 'units', 'cell_methods' and 'cell_measures'
+    attributes for local_var. Only header metadata is inspected, never array data.
+
+    :return: ``{'units': ..., 'cell_methods': ..., 'cell_measures': ...}`` (any may be None
+        if the attribute isn't present), or ``_INSPECTION_ERROR`` if the file exists but
+        can't be opened/read (e.g. corrupt netCDF) or doesn't contain local_var.
     """
     try:
         with Dataset(nc_path, 'r') as dataset:
@@ -790,18 +884,22 @@ def _input_attrs(nc_path: str, local_var: str) -> Union[dict, object]:
             return {
                 'units': getattr(variable, 'units', None),
                 'cell_methods': getattr(variable, 'cell_methods', None),
+                'cell_measures': getattr(variable, 'cell_measures', None),
             }
     except Exception:
-        fre_logger.debug('could not inspect %s in %s for units/cell_methods', local_var,
-                         nc_path, exc_info=True)
+        fre_logger.debug('could not inspect %s in %s for units/cell_methods/cell_measures',
+                         local_var, nc_path, exc_info=True)
         return _INSPECTION_ERROR
 
 
 def _attrs_finding(mip_units: list, mip_cell_methods: list, files: list,
-                   local_var: Optional[str] = None) -> dict:
+                   local_var: Optional[str] = None,
+                   mip_cell_measures: Optional[dict] = None) -> dict:
     """Build the attrs report entry for one variable, comparing its MIP-table-declared
-    ``units``/``cell_methods`` against the actual attributes found in a representative input
+    ``units``/``cell_methods``/``cell_measures`` (the last as returned by
+    ``_mip_cell_measures``) against the actual attributes found in a representative input
     file."""
+    mip_cell_measures = mip_cell_measures or {'values': [], 'problem': None}
     if not files:
         return {'status': 'unknown', 'reason': 'no input files found to inspect'}
 
@@ -812,16 +910,26 @@ def _attrs_finding(mip_units: list, mip_cell_methods: list, files: list,
     if input_attrs is _INSPECTION_ERROR:
         return {
             'status': 'unknown',
-            'reason': f'could not inspect {representative} for units/cell_methods '
-                      '(file is unreadable or corrupt)',
+            'reason': f'could not inspect {representative} for units/cell_methods/'
+                      'cell_measures (file is unreadable or corrupt)',
             'file': str(representative),
         }
 
     units_status = _attr_status(mip_units, input_attrs.get('units'))
     cell_methods_status = _attr_status(mip_cell_methods, input_attrs.get('cell_methods'))
+    cell_measures_status = _cell_measures_status(mip_cell_measures,
+                                                 input_attrs.get('cell_measures'))
+    cell_measures_entry = {
+        'status': cell_measures_status,
+        'mip_table': mip_cell_measures['values'] or None,
+        'input': input_attrs.get('cell_measures'),
+    }
+    if 'lookup_keys' in mip_cell_measures:
+        cell_measures_entry['lookup_keys'] = mip_cell_measures['lookup_keys']
 
+    all_ok = units_status == cell_methods_status == cell_measures_status == 'ok'
     return {
-        'status': 'ok' if units_status == 'ok' and cell_methods_status == 'ok' else 'mismatch',
+        'status': 'ok' if all_ok else 'mismatch',
         'file': str(representative),
         'units': {
             'status': units_status,
@@ -833,6 +941,7 @@ def _attrs_finding(mip_units: list, mip_cell_methods: list, files: list,
             'mip_table': mip_cell_methods or None,
             'input': input_attrs.get('cell_methods'),
         },
+        'cell_measures': cell_measures_entry,
     }
 
 
@@ -960,11 +1069,14 @@ def _build_files_report(table_data: Optional[dict], mip_era: str,
                         start: Optional[int] = None, stop: Optional[int] = None,
                         ps_fallback: Optional[dict] = None,
                         grid_check: Optional[dict] = None,
-                        multi_brand_mapped: Optional[dict] = None) -> dict:
+                        multi_brand_mapped: Optional[dict] = None,
+                        cmip7_cell_measures: Optional[dict] = None) -> dict:
     """Per one-to-one-mapped variable, and per source of a CMIP7 multi-brand variable
     (`multi_brand_mapped`, see ``_split_multi_brand``) keyed by its branded name, so its MIP
     table lookups only see that brand's entry: staging status, vertical-dim consistency, units/
-    cell_methods consistency, and/or actual-value range (all resolved straight from pp_dir),
+    cell_methods/cell_measures consistency (CMIP7 cell_measures come from
+    `cmip7_cell_measures`, see ``_mip_cell_measures``), and/or actual-value range (all
+    resolved straight from pp_dir),
     and/or whether CMOR has produced matching output (resolved from `output_files_index`, see
     ``_index_output_files``). Only variables mapped from exactly one component are checked --
     unmapped variables have no files to look at, and multiply-mapped ones are already flagged
@@ -1026,7 +1138,11 @@ def _build_files_report(table_data: Optional[dict], mip_era: str,
             mip_units = _mip_variable_field_values(table_data or {}, var, mip_era, 'units')
             mip_cell_methods = _mip_variable_field_values(
                 table_data or {}, var, mip_era, 'cell_methods')
-            var_entry['attrs'] = _attrs_finding(mip_units, mip_cell_methods, files, local_var=gfdl_key)
+            mip_cell_measures = _mip_cell_measures(table_data or {}, var, mip_era,
+                                                   cmip7_cell_measures)
+            var_entry['attrs'] = _attrs_finding(mip_units, mip_cell_methods, files,
+                                                local_var=gfdl_key,
+                                                mip_cell_measures=mip_cell_measures)
         if check_range:
             bounds = _mip_variable_range_bounds(table_data or {}, var, mip_era)
             var_entry['range'] = _range_finding(bounds, files, dmls_bin, local_var=gfdl_key)
@@ -1187,11 +1303,13 @@ def _build_table_report(table_path: str, mip_era: str, varlists_by_table: dict,
     if any_files_check and pp_dir is not None and table_target is not None:
         needs_table_data = check_dims or check_output or check_attrs or check_range
         table_data = get_json_file_data(table_path) if needs_table_data else None
+        cmip7_cell_measures = _load_cmip7_cell_measures(str(Path(table_path).parent)) \
+            if check_attrs and mip_era.lower() == 'cmip7' else None
         report_entry['files'] = _build_files_report(
             table_data, mip_era, table_target, pp_dir, one_to_one_mapped,
             check_staging, check_dims, check_output, check_attrs, check_range,
             output_files_index, dmls_bin, start, stop, ps_fallback, grid_check,
-            multi_brand_mapped=multi_brand_mapped
+            multi_brand_mapped=multi_brand_mapped, cmip7_cell_measures=cmip7_cell_measures
         )
 
     return report_entry
@@ -1284,14 +1402,23 @@ def _attrs_findings(var_entry: dict) -> list:
         return [('yellow', f"attrs=unknown ({attrs.get('reason')})")]
 
     findings = []
-    for field_name in ('units', 'cell_methods'):
-        field = attrs[field_name]
-        if field['status'] != 'ok':
-            color = 'red' if field['status'] == 'mismatch' else 'yellow'
-            findings.append((color, (
-                f"{field_name}={field['status']} "
-                f"(table wants {field['mip_table']}, input has {field['input']!r})"
-            )))
+    for field_name in ('units', 'cell_methods', 'cell_measures'):
+        field = attrs.get(field_name)
+        if field is None or field['status'] == 'ok':
+            continue
+        color = 'red' if field['status'] == 'mismatch' else 'yellow'
+        if field['status'] == 'not_in_lookup':
+            lookup_keys = ', '.join(field.get('lookup_keys') or [])
+            detail = (f'no {CMIP7_CELL_MEASURES_FILE} entry for {lookup_keys}; '
+                      'fremor run would write an empty cell_measures')
+        elif field['status'] == 'lookup_unavailable':
+            detail = (f'could not read {CMIP7_CELL_MEASURES_FILE} from the MIP tables '
+                      'directory; fremor run needs it for CMIP7')
+        else:
+            detail = f"table wants {field['mip_table']}, input has {field['input']!r}"
+            if field_name == 'cell_measures':
+                detail += ', compared by measure type'
+        findings.append((color, f"{field_name}={field['status']} ({detail})"))
     return findings
 
 
@@ -1572,10 +1699,13 @@ def cmor_check_subtool(
         ``directories.outdir`` to be set.
     :type check_output: bool
     :param check_attrs: if True, for every one-to-one-mapped variable also check whether a
-        representative input file's ``units`` and ``cell_methods`` attributes match what the
-        MIP table declares (e.g. catching a variable mapped from the wrong diagnostic, or an
-        accumulated field mapped where an instantaneous one is expected). Only header metadata
-        is inspected, never array data. The human-readable output omits normal results.
+        representative input file's ``units``, ``cell_methods`` and ``cell_measures``
+        attributes match what the MIP table declares (e.g. catching a variable mapped from the
+        wrong diagnostic, or an accumulated field mapped where an instantaneous one is
+        expected). ``cell_measures`` is compared by measure type (area/volume); for CMIP7 a
+        variable missing from ``CMIP7_cell_measures.json`` is also flagged. Only header
+        metadata is inspected, never array data. The human-readable output omits normal
+        results.
     :type check_attrs: bool
     :param check_range: if True, for every one-to-one-mapped variable also check whether a
         representative input file's actual data values fall within the MIP table's declared

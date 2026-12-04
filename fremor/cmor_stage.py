@@ -9,14 +9,17 @@ from dataclasses import dataclass
 from pathlib import Path
 import subprocess
 import sys
-from typing import Optional, Sequence
+from typing import Callable, List, Optional, Sequence
 
 import yaml
 
 from .cmor_constants import STATIC_FREQ
-from .cmor_helpers import ( component_input_path, get_bronx_freq_from_mip_table, is_static_component,
-                            resolve_named_ps_source )
-from .cmor_reduce import varlist_target
+from .cmor_helpers import ( cmip7_brands, component_input_path, conv_bronx_to_cmip7_freq,
+                            get_bronx_freq_from_mip_table, get_json_file_data, is_static_component,
+                            resolve_named_ps_source, yaml_archive_dir )
+from .cmor_mixer import ( STATIC_ISO_DATETIME, expected_output_prefix, find_existing_output,
+                          index_existing_outputs, matches_output_identity, output_identity )
+from .cmor_reduce import parse_varlist_value, varlist_target
 
 
 fre_logger = logging.getLogger(__name__)
@@ -186,9 +189,11 @@ def _load_stage_config(yamlfile: str,
 def _component_stage_files(input_dir: Path,
                            local_variables: set[str],
                            start: Optional[int],
-                           stop: Optional[int]) -> set[Path]:
+                           stop: Optional[int],
+                           is_done: Optional[Callable[[Path, str], bool]] = None) -> set[Path]:
     """
-    Collect mapped primary and auxiliary files from one component directory.
+    Collect mapped primary and auxiliary files from one component directory. A primary file
+    for which ``is_done(path, local_var)`` holds is left out, together with its ps companion.
     """
     if not input_dir.is_dir():
         raise FileNotFoundError(f'input directory does not exist: {input_dir}')
@@ -200,6 +205,8 @@ def _component_stage_files(input_dir: Path,
             continue
         if not _in_year_range(path, start, stop):
             continue
+        if is_done is not None and is_done(path, parts[-2]):
+            continue
 
         input_files.add(path.resolve())
         ps_path = path.with_name('.'.join((*parts[:-2], 'ps', 'nc')))
@@ -209,21 +216,88 @@ def _component_stage_files(input_dir: Path,
 
 
 def _static_stage_files(static_file: Path,
-                        local_variables: set[str]) -> set[Path]:
+                        local_variables: set[str],
+                        is_done: Optional[Callable[[Path, str], bool]] = None) -> set[Path]:
     """
     The static file a static component's mapped variables are all read from, if any are
-    mapped. Its fields are time-invariant, so the run's year bounds do not apply.
+    mapped. Its fields are time-invariant, so the run's year bounds do not apply. Left out
+    when ``is_done(static_file, local_var)`` holds for every one of them.
     """
     if not local_variables:
         return set()
     if not static_file.is_file():
         raise FileNotFoundError(f'static file does not exist: {static_file}')
+    if is_done is not None and all(is_done(static_file, local_var) for local_var in local_variables):
+        return set()
     return {static_file.resolve()}
 
 
-def collect_stage_files(yamlfile: str,
+class _ExistingOutputs: # pylint: disable=too-few-public-methods
+    """
+    Tells, for ``fremor stage --continue``, whether an input file's CMORized output already
+    exists -- the way ``fremor yaml --continue`` does, purely by filename -- under the run's
+    ``<outdir>/<component>/<table>`` or, for files named with this experiment's identifiers,
+    under the yaml's ``directories.archive_dir`` or any of ``existing_dirs``. Each directory
+    is listed once.
+    """
+
+    def __init__(self, stage_config: _StageConfig, existing_dirs: Optional[Sequence[str]]):
+        directories = stage_config.document['directories']
+        self.outdir = Path(os.path.expandvars(directories['outdir']))
+        self.exp_cfg = get_json_file_data(os.path.expandvars(stage_config.document['exp_json']))
+        self.mip_era = stage_config.mip_era
+        self.extra_outputs: List[Path] = []
+        archive_dir = yaml_archive_dir(directories)
+        dirs = list(existing_dirs or [])
+        if archive_dir is not None and archive_dir not in dirs:
+            dirs.insert(0, archive_dir)
+        for existing_dir in dirs:
+            found = index_existing_outputs(os.path.expandvars(existing_dir))
+            fre_logger.info('found %d output file(s) under %s', len(found), existing_dir)
+            self.extra_outputs.extend(found)
+
+    def checker(self, table_name: str, table_path: Path, component: dict,
+                component_freq: str) -> Callable[[Path, str], bool]:
+        """``is_done(path, local_var)`` for one component of one table target."""
+        table_cfgs = get_json_file_data(str(table_path))
+        with open(os.path.expandvars(component['variable_list']), encoding='utf-8') as handle:
+            variable_list = json.load(handle)
+        overrides = {}
+        if self.mip_era == 'CMIP7':
+            overrides['frequency'] = conv_bronx_to_cmip7_freq(component_freq)
+        identity = output_identity(self.exp_cfg, overrides)
+        outputs = index_existing_outputs(
+            str(self.outdir / component['component_name'] / table_name)) + \
+            [path for path in self.extra_outputs if matches_output_identity(path, identity)]
+
+        def is_done(path: Path, local_var: str) -> bool:
+            if not outputs:
+                return False
+            try:
+                target_var, reduce = parse_varlist_value(variable_list.get(local_var))
+            except ValueError:
+                return False
+            # several brands: only the file's header tells which one it gets, and reading it
+            # would recall the file from tape, which is what is being avoided
+            if self.mip_era == 'CMIP7' and len(cmip7_brands(table_cfgs, target_var)) != 1:
+                return False
+            prefix = expected_output_prefix(str(path), local_var, target_var, table_cfgs,
+                                            str(table_path), self.mip_era, reduce)
+            iso_datetime = STATIC_ISO_DATETIME if is_static_component(component) \
+                else path.name.split('.')[-3]
+            existing = find_existing_output(prefix, iso_datetime, outputs)
+            if existing is not None:
+                fre_logger.info('output already exists, not staging %s: %s', path, existing)
+            return existing is not None
+
+        return is_done
+
+
+def collect_stage_files(yamlfile: str, # pylint: disable=too-many-locals
                         start: Optional[str] = None,
-                        stop: Optional[str] = None) -> list[str]:
+                        stop: Optional[str] = None,
+                        skip_existing: bool = False,
+                        existing_dirs: Optional[Sequence[str]] = None) -> list[str]:
     """
     Collect the unique input files that a YAML-driven fremor run can consume.
 
@@ -233,8 +307,17 @@ def collect_stage_files(yamlfile: str,
     Year bounds follow ``fremor yaml`` semantics: a chunk is selected only when its
     complete filename date range falls within the requested bounds. A static component's
     static file, ``<component>.static.nc``, is selected regardless of them.
+
+    With ``skip_existing``, the inputs ``fremor yaml --continue`` would skip are left out:
+    those whose output already exists under the yaml's ``<outdir>/<component>/<table>``, or,
+    named with this experiment's identifiers, under its ``directories.archive_dir`` or any of
+    ``existing_dirs`` (see
+    ``cmor_run_subtool``). A ``ps_component`` file is then kept only for the date ranges still
+    to run. A CMIP7 variable with several brands in its table is always kept: telling its
+    brand would mean reading the input file.
     """
     stage_config = _load_stage_config(yamlfile, start, stop)
+    existing = _ExistingOutputs(stage_config, existing_dirs) if skip_existing else None
 
     input_files: set[Path] = set()
     for table_target in stage_config.document.get('table_targets') or []:
@@ -245,6 +328,7 @@ def collect_stage_files(yamlfile: str,
         table_path = (stage_config.table_dir /
                      f'{_table_json_prefix(stage_config.mip_era)}_{table_name}.json')
         freq = _frequency(table_target, table_path, stage_config.mip_era)
+        table_files: set[Path] = set()
 
         for component in table_target.get('target_components') or []:
             variable_list_path = Path(os.path.expandvars(component['variable_list']))
@@ -257,26 +341,32 @@ def collect_stage_files(yamlfile: str,
                     f"freq is required for component {component['component_name']!r} in "
                     f"CMIP7 table target {table_name!r}")
             input_path = Path(component_input_path(stage_config.pp_dir, component_freq, component))
+            is_done = None if existing is None or not local_variables else \
+                existing.checker(table_name, table_path, component, component_freq)
             if is_static_component(component):
-                input_files.update(_static_stage_files(input_path, local_variables))
+                table_files.update(_static_stage_files(input_path, local_variables, is_done))
                 continue
             input_dir = input_path
-            input_files.update(
+            table_files.update(
                 _component_stage_files(
-                    input_dir, local_variables, stage_config.start, stage_config.stop
+                    input_dir, local_variables, stage_config.start, stage_config.stop, is_done
                 )
             )
+        input_files.update(table_files)
 
         ps_fallback = resolve_named_ps_source(
             table_target, stage_config.document.get('table_targets') or [], stage_config.pp_dir, freq)
         if ps_fallback is not None:
             if Path(ps_fallback['indir']).is_dir():
-                input_files.update(
-                    _component_stage_files(
-                        Path(ps_fallback['indir']), {ps_fallback['local_var']},
-                        stage_config.start, stage_config.stop
-                    )
+                ps_files = _component_stage_files(
+                    Path(ps_fallback['indir']), {ps_fallback['local_var']},
+                    stage_config.start, stage_config.stop
                 )
+                if existing is not None:
+                    # only the date ranges some input still to run has
+                    pending = {path.name.split('.')[-3] for path in table_files}
+                    ps_files = {path for path in ps_files if path.name.split('.')[-3] in pending}
+                input_files.update(ps_files)
             else:
                 fre_logger.warning('ps_component directory %s for table %s does not exist',
                                    ps_fallback['indir'], table_name)
@@ -284,17 +374,25 @@ def collect_stage_files(yamlfile: str,
     return sorted(str(path) for path in input_files)
 
 
-def cmor_stage_subtool(yamlfile: str,
+def cmor_stage_subtool(yamlfile: str, # pylint: disable=too-many-arguments, too-many-positional-arguments
                        start: Optional[str] = None,
                        stop: Optional[str] = None,
                        dmget_bin: str = 'dmget',
                        dry_run: bool = False,
-                       log_file: Optional[str] = None) -> list[str]:
+                       log_file: Optional[str] = None,
+                       skip_existing: bool = False,
+                       existing_dirs: Optional[Sequence[str]] = None) -> list[str]:
     """
-    Collect YAML run inputs and submit all of them in one ``dmget`` call.
+    Collect YAML run inputs and submit all of them in one ``dmget`` call. With
+    ``skip_existing``, inputs whose output already exists are left out (see
+    ``collect_stage_files``), and finding none left to stage is not an error.
     """
-    input_files = collect_stage_files(yamlfile=yamlfile, start=start, stop=stop)
+    input_files = collect_stage_files(yamlfile=yamlfile, start=start, stop=stop,
+                                      skip_existing=skip_existing, existing_dirs=existing_dirs)
     if not input_files:
+        if skip_existing:
+            fre_logger.info('every mapped input file of %s already has its output', yamlfile)
+            return input_files
         raise ValueError(f'no mapped input files found for {yamlfile}')
 
     fre_logger.info('found %d unique input files to stage', len(input_files))
